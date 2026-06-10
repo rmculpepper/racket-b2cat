@@ -7,12 +7,11 @@
          racket/pretty
          racket/path
          db/base
-         db/sqlite3
-         sql)
+         db/sqlite3)
 
 (define-logger b2cat)
 
-;; ----------------------------------------
+;; ============================================================
 ;; Commands
 
 (define usage-text #<<EOF
@@ -23,7 +22,6 @@ b2cat <subcommand> [<args>]
 
 Subcommands:
 
-  init          initialize database
   catalog       update catalog db from filesystem & b2sum files
   uncatalog     remove entries from catalog (w/o looking at filesystem)
   record        create b2sum file for directory contents
@@ -52,8 +50,6 @@ EOF
 
 (define (run-command args)
   (match args
-    [(list* "init" rest)
-     (run-init rest)]
     [(list* "catalog" rest)
      (run-catalog rest)]
     [(list* "uncatalog" rest)
@@ -78,16 +74,6 @@ EOF
 
 (define (make-program-name subcommand)
   (format "b2db.rkt ~a" subcommand))
-
-(define (run-init args)
-  (command-line
-   #:program (make-program-name "init")
-   #:argv args
-   #:args ()
-   (define db (open-db 'create))
-   (parameterize ((current-db db))
-     (db-init!))
-   (disconnect db)))
 
 (define (run-catalog args)
   (define the-label #"")
@@ -197,72 +183,8 @@ EOF
                 #:order-by prefix path))))
    (disconnect db)))
 
-;; ----------------------------------------
-;; Parameters
 
-(define current-db-path
-  (make-parameter
-   (build-path (find-system-path 'pref-dir) "b2cat.db")))
-
-(define report:detail '(unmodified
-                        modified/found modified/not-found
-                        new/found new-not-found))
-(define report:content '(found not-found))
-(define report:path '(unmodified modified new))
-(define current-check-report (make-parameter report:detail))
-
-(define current-follow-links? (make-parameter #t))
-(define current-ignore-unreadable? (make-parameter #f))
-(define current-trust-mtime? (make-parameter #t))
-
-;; When traversing a directory (for catalog or scan), read "dir.b2sum" (or
-;; alternates listed below) and trust an entry for `subpath` when
-;; - (current-trust-dir-b2sum?) is true, AND
-;; - (current-trust-mtime?) is true, AND
-;; - `subpath` is an existing file, AND
-;; - its mtime is no later than the mtime of "dir.b2sum".
-(define current-trust-dir-b2sum? (make-parameter #t))
-(define default-dir-b2sum-names '("dir.b2sum" ".b2sum"))
-(define current-dir-b2sum-files
-  (make-parameter (map string->path default-dir-b2sum-names)))
-
-;; When traversing a directory for catalog, read .b2sum files (other than
-;; "dir.b2sum" or alternates) and catalog its contents with .b2sum file path as
-;; a prefix.
-(define current-read-b2sum-files? (make-parameter #f))
-
-;; When traversing a directory (for catalog or scan), exclude directory entries
-;; appearing in `(current-exclude)`.
-(define current-exclude (make-parameter '())) ;; (Listof (U Regexp PathElem))
-(define dotfile-rx #rx#"^[.]")
-
-(define current-db (make-parameter #f))
-(define current-label (make-parameter #""))
-
-;; current-b2hash : Parameter of Hash[Path => FileInfo]
-(define current-b2hash (make-parameter (hash)))
-
-;; get-db : -> Connection
-(define (get-db [who 'get-db])
-  (or (current-db)
-      (error who "db connection not set")))
-
-;; get-dir-b2sum-file : (Listof PathElement) -> PathElement/#f
-;; Get b2sum file for directory contents (if trusted).
-(define (get-dir-b2sum-file entries)
-  (and (current-trust-dir-b2sum?)
-       (for/or ([b2sum-file (in-list (current-dir-b2sum-files))])
-         (and (member b2sum-file entries) b2sum-file))))
-
-;; exclude? : Path PathElem -> Boolean
-;; Exclude directory entry from processing?
-(define (exclude? dir path)
-  (for/or ([exclude (in-list (current-exclude))])
-    (cond [(path? exclude) (equal? path exclude)]
-          [(byte-regexp? exclude) (regexp-match? exclude path)]
-          [else (error 'exclude? "bad: ~e" exclude)])))
-
-;; ----------------------------------------
+;; ============================================================
 ;; Data
 
 ;; Label = Bytes
@@ -270,49 +192,87 @@ EOF
 ;; - #"" represents "on permanent filesystem"
 ;; - other labels represent removable media, etc
 
-;; CatPath = Path | Bytes
-;; Represents catalogued item, relative to some medium.
-;; - absolute path (starts with "/") -- represents file (label is #"")
-;; - absolute path || 0 || path -- represents entry in .b2sum file
-;;   (1) absolute path indicates the .b2sum file
-;;   (2) path of entry within .b2sum file (usually relative)
+;; CatPath is one of
+;; - Path -- represents file (absolute path unless label nonempty)
+;; - (b2line Path Path) -- represents entry in .b2sum file
 ;;   Note: dir.b2sum file entries are stored as ordinary paths
+;; Represents catalogued item, relative to some medium.
+(struct b2line (b2file subpath) #:prefab)
 
 ;; catpath->bytes : CatPath -> Bytes
 (define (catpath->bytes cpath)
-  (cond [(path? cpath) (path->bytes cpath)]
-        [(bytes? cpath) cpath]
-        [else (raise-argument-error 'catpath->bytes "(or/c path? bytes?)" cpath)]))
+  (match cpath
+    [(? path? path)
+     (path->bytes path)]
+    [(b2line b2file subpath)
+     (bytes-append (path->bytes b2fil2) #"\0" (path->bytes subpath))]))
 
-;; catpath-join : CatPath Catpath -> Bytes
-(define (catpath-join b2file subpath)
-  (bytes-append (catpath->bytes b2file) #"\0" (catpath->bytes subpath)))
+;; bytes->catpath : Bytes -> CatPath
+(define (bytes->catpath bs)
+  (cond [(for/first ([i (in-naturals)] [b (in-bytes bs)] #:when (zero? b)) i)
+         => (lambda (nul-index)
+              (b2line (bytes->path (subbytes bs 0 nul-index))
+                      (bytes->path (subbytes bs (add1 nul-index)))))]
+        [else (bytes->path bs)]))
 
-;; catpath-split : CatPath -> (U Path (cons Path Path))
-(define (catpath-split cpath)
-  (cond [(path? cpath) cpath]
-        [(bytes? cpath)
-         (cond [(for/first ([i (in-naturals)] [b (in-bytes cpath)] #:when (= b 0))
-                  i)
-                => (lambda (i)
-                     (cons (bytes->path (subbytes cpath 0 i))
-                           (bytes->path (subbytes cpath (add1 i)))))]
-               [else (bytes->path cpath)])]
-        [else (raise-argument-error 'catpath-split "(or/c path? bytes?)" cpath)]))
 
 ;; B2 = Bytes[B2HEXLEN], hex encoded
-(define B2HEXLEN (* 2 (quotient 512 8)))
+(define B2LEN (quotient 512 8))
+(define B2HEXLEN (* 2 B2LEN))
 
+;; b2? : Any -> Boolean
 (define (b2? v)
-  (and (bytes? v) (= (bytes-length v B2HEXLEN))))
+  (and (bytes? v)
+       (= (bytes-length v B2HEXLEN))
+       (regexp-match? #rx#"^[0-9a-fA-F]*$" v)))
 
+;; b2=? : B2 B2 -> Boolean
 (define (b2=? x y)
   (unless (b2? x) (raise-argument-error 'b2=? "b2?" x))
   (unless (b2? y) (raise-argument-error 'b2=? "b2?" y))
   (equal? x y))
 
+;; b2->bytes : B2 -> Bytes
+(define (b2->bytes b2)
+  (define (decode c)
+    (cond [(<= (char->integer #\0) c (char->integer #\9))
+           (- c (char->integer #\0))]
+          [(<= (char->integer #\a) c (char->integer #\f))
+           (- c (char->integer #\a))]
+          [(<= (char->integer #\A) c (char->integer #\F))
+           (- c (char->integer #\A))]
+          [else (error 'b2->bytes "invalid")]))
+  (unless (b2? b2) (raise-argument-error 'b2->bytes "b2?" b2))
+  (define bs (make-bytes B2LEN))
+  (for ([bsi (in-range 0 B2LEN)] [b2i (in-range 0 B2HEXLEN 2)])
+    (bytes-set! bs bsi
+                (+ (arithmetic-shift (decode (bytes-ref bs b2i)) 4)
+                   (decode (bytes-ref bs (add1 b2i))))))
+  bs)
+
+;; bytes->b2 : Bytes -> B2
+(define (bytes->b2 bs)
+  (define (encode n)
+    (bytes-ref #"0123456789abcdef" n))
+  (unless (and (bytes? bs) (= (bytes-length bs) B2LEN))
+    (error 'bytes->b2 "bad argument: ~e" bs))
+  (define b2 (make-bytes B2HEXLEN))
+  (for ([b2i (in-range 0 B2HEXLEN 2)] [c (in-bytes bs)])
+    (bytes-set! b2 b2i (encode (bitwise-bit-field c 4 8)))
+    (bytes-set! b2 (add1 b2i) (encode (bitwise-bit-field c 0 4))))
+  b2)
+
 ;; FileInfo = (fileinfo Integer B2)
 (struct fileinfo (mtime b2) #:prefab)
+
+;; fileinfo-newest : (U FileInfo #f) ... -> (U FileInfo #f)
+(define (fileinfo-newest . infos)
+  (for/fold ([newest #f]) ([info (in-list info)])
+    (cond [(not info) newest]
+          [(not newest) info]
+          [(> (fileinfo-mtime info) (fileinfo-mtime newest)) info]
+          [else newest])))
+
 
 ;; B2Hash = (Hash Path => FileInfo)
 
@@ -326,97 +286,123 @@ EOF
              [else (hash-set h path (fileinfo mtime b2))])]
       [#f (hash-set h path (fileinfo mtime b2))])))
 
-;; fs-get-fileinfo : Path -> FileInfo
-;; Get file info, using b2hash (if trusted) or filesystem.
-(define (fs-get-fileinfo path)
-  (define now-mtime (file-or-directory-modify-seconds path))
-  (or (b2hash-get-fileinfo path now-mtime)
-      (fileinfo now-mtime (file-b2sum path))))
+;; b2hash-get-fileinfo : Path [Real] -> (U FileInfo #f)
+;; If mtime is given, only return info if not earlier than mtime.
+(define (b2hash-get-fileinfo h path [mtime -inf.0])
+  (define info (hash-ref h path #f))
+  (and info (<= mtime (fileinfo-mtime info)) info))
 
-;; b2hash-get-fileinfo : Path Integer -> (U FileInfo #f)
-(define (b2hash-get-fileinfo path now-mtime)
-  (cond [(and (current-trust-mtime?) (hash-ref (current-b2hash) path #f))
-         => (lambda (b2fi)
-              (define b2fi-mtime (fileinfo-mtime b2fi))
-              (and (<= now-mtime b2fi-mtime) b2fi))]
-        [else #f]))
 
-;; b2hash-get-b2 : Path Integer -> (U B2 #f)
-(define (b2hash-get-b2 path now-mtime)
-  (cond [(b2hash-get-fileinfo path now-mtime) => fileinfo-b2]
-        [else #f]))
+;; ============================================================
+;; Configuration
 
-;; ----------------------------------------
+(define report:detail '(unmodified
+                        modified/found modified/not-found
+                        new/found new-not-found))
+(define report:content '(found not-found))
+(define report:path '(unmodified modified new))
+
+(define dotfile-rx #rx#"^[.]")
+
+
+(define default-config
+  (hasheq
+   ;; Location of DB file. If db-file is absolute, db-path-base is ignored.
+   'db-path-base 'pref-dir
+   'db-file "db2cat.db"
+
+   ;; Controls which differences between filesystem and catalog are reported.
+   'traverse-report report:detail
+
+   ;; Follow soft links? If false, then soft links are excluded from traversal.
+   ;; Note: no cycle detection or follow limit, so if true, may loop forever.
+   'follow-links? #f
+
+   ;; Ignore unreadable files/directories? If false, raises error instead.
+   'ignore-unreadable? #f
+
+   ;; Trust recorded (in DB or "dir.b2sum") b2sum if recorded mtime is not
+   ;; earlier than mtime of file.
+   'trust-mtime? #t
+
+   ;; Read "dir.b2sum" (or alternates) and trust entry for `subpath` when
+   ;; - trust-dir-b2sum? is true AND
+   ;; - trust-mtime? is true, AND
+   ;; - `subpath` is an existing file, AND
+   ;; - its mtime is no later than the mtime of "dir.b2sum".
+   'trust-dir-b2sum? #t
+
+   ;; File names accepted as "dir.b2sum".
+   'dir-b2sum-files '("dir.b2sum" ".b2sum")
+
+   ;; Read .b2sum files (other than "dir.b2sum" and alternates) and catalog its
+   ;; contents with the .b2sum file as prefix.
+   'read-other-b2sum-files? #f
+
+   ;; Exclude directory entries equal to path element or matching regexp.
+   'excludes null
+   ))
+
+;; resolve-db-path : String Symbol -> CompletePath
+(define (resolve-db-path file-str base)
+  (define file (string->path file-str))
+  (cond [(complete-path? file) file]
+        [else (build-path (find-system-path base) file)]))
+
+
+
+
+;; ============================================================
 ;; Database
 
-(define (open-db [mode 'read-only])
-  (sqlite3-connect #:mode mode #:database (current-db-path)))
+(define (open-db db-path [mode 'read-only])
+  (sqlite3-connect #:mode mode #:database db-path))
 
-(define (db-init!)
-  (define db (get-db 'db-init))
+(define (db-init db)
+  (query-exec db
+    "CREATE TABLE b2cat (key TEXT PRIMARY KEY, value ANY)")
   (query-exec db
     (string-append
-     "CREATE TABLE IF NOT EXISTS b2sums ("
+     "CREATE TABLE files ("
      " label BLOB NOT NULL, path BLOB NOT NULL,"
      " mtime INTEGER NOT NULL, b2 BLOB NOT NULL,"
      " PRIMARY KEY (label, path))"))
   (query-exec db
-    "CREATE INDEX IF NOT EXISTS b2sums_b2 ON b2sums (b2)")
+    "CREATE INDEX files_b2 ON files (b2)")
+  (db-set-meta db "schema version" 1)
+  (db-set-meta db "b2cat version" "0.1")
   (void))
 
-(define (db-lookup-b2 b2)
-  (query-rows (get-db 'db-lookup-b2)
-    "SELECT label, path FROM b2sums WHERE b2 = ?" b2))
+(define (db-get-meta db key)
+  (query-maybe-value db
+    "SELECT value FROM b2cat WHERE key = ?"
+    key))
+(define (db-set-meta db key value)
+  (query-exec db
+    "INSERT OR REPLACE INTO b2cat (key, value) VALUES (?, ?)"
+    key value))
 
-(define (db-get-fileinfo cpath #:label [label (current-label)])
-  (define db (get-db 'db-get-fileinfo))
-  (match (query-maybe-row db
-           "SELECT mtime, b2 FROM b2sums WHERE label = ? AND path = ?"
-           label (catpath->bytes cpath))
-    [(vector mtime b2)
-     (fileinfo mtime b2)]
-    [#f #f]))
-
-(define (db-set-fileinfo! cpath info #:mode [mode #f] #:label [label (current-label)])
-  (define db (get-db 'db-set-fileinfo!))
-  (match-define (fileinfo mtime b2) info)
-  (let loop ([mode mode])
-    (case mode
-      [(update)
-       (query-exec db
-         "UPDATE b2sums SET mtime = ?, b2 = ? WHERE label = ? AND path = ?"
-         mtime b2 label (catpath->bytes cpath))]
-      [(insert)
-       (query-exec db
-         "INSERT INTO b2sums (label, path, mtime, b2) VALUES (?, ?, ?, ?)"
-         label (catpath->bytes cpath) mtime b2)]
-      [else (loop (if (db-get-fileinfo cpath #:label label) 'update 'insert))])))
-
-;; ----------------------------------------
-
-;; uncatalog-path : CompletePath -> Void
-(define (uncatalog-path rootp
-                        #:label [label (current-label)]
-                        #:dry-run? [dry-run? #f])
-  (define db (get-db 'uncatalog-path))
+;; db-uncatalog : DB Bytes Path -> Void
+(define (db-uncatalog db label rootp)
   (define root (path->bytes rootp))
   (define root/ (if (regexp-match? #rx#"/$" root) root (bytes-append root #"/")))
   (define root0 (bytes-append root #"\0"))
   (when #t ;; dry-run?
     (pretty-print
      (query-rows db
-       (string-append "SELECT label, path FROM b2sums WHERE label = ? AND ("
-                      "path = ? OR substr(path, ?) = ? OR substr(path, ?) = ?)")
+       (string-append
+        "SELECT label, path FROM files WHERE label = ? AND ("
+        "path = ? OR substr(path, 1, ?) = ? OR substr(path, 1, ?) = ?)")
        label root (bytes-length root/) root/ (bytes-length root0) root0)))
-  (unless dry-run?
+  (unless #f ;; dry-run?
     (query-exec db
-      "DELETE FROM b2sums WHERE label = ? AND path = ?"
+      "DELETE FROM files WHERE label = ? AND path = ?"
       label root)
     (query-exec db
-      "DELETE FROM b2sums WHERE label = ? AND substr(path,?) = ?"
+      "DELETE FROM files WHERE label = ? AND substr(path, 1, ?) = ?"
       label (bytes-length root/) root/)
     (query-exec db
-      "DELETE FROM b2sums WHERE label = ? AND substr(path,?) = ?"
+      "DELETE FROM files WHERE label = ? AND substr(path, 1, ?) = ?"
       label (bytes-length root0) root0)))
 
 ;; ----------------------------------------
@@ -425,90 +411,396 @@ EOF
 ;; Paths are absolute if label is empty (usual case), but may be relative if
 ;; label is non-empty (note: must set current directory, then).
 
-;; catalog-path : Path -> Void
-(define (catalog-path path)
-  (cond [(and (not (current-follow-links?)) (link-exists? path))
-         (void)]
-        [(directory-exists? path)
-         (cond [(path-permits? path '(read execute))
-                (catalog-directory path)]
+;; ----------------------------------------
+;; Check -- read filesystem & db, compare
+
+;; Paths are relative to current directory.
+
+;; ----------------------------------------
+;; Record -- write to filesystem (read from db)
+
+#;
+;; record-b2sum : Path/#f -> Void
+;; If b2sum-file is #f, try to choose from directory contents.
+;; Works on current directory.
+(define (record-b2sum b2sum-file0)
+  (define entries (directory-list (current-directory) #:build? #f))
+  (define b2sum-file
+    (or b2sum-file0
+        (get-dir-b2sum-file entries)
+        (let ([fs (current-dir-b2sum-files)]) (and (pair? fs) (car fs)))))
+  (define in-mtime
+    (if (file-exists? b2sum-file) (file-or-directory-modify-seconds b2sum-file) 0))
+  (define b2entries
+    (if (file-exists? b2sum-file) (read-b2sum-file b2sum-file #f) null))
+  (define b2hash (b2hash-merge (hash) in-mtime b2entries))
+  ___)
+
+;; ============================================================
+;; Traverse
+
+;; Paths are absolute if label is empty (usual case), but may be relative if
+;; label is non-empty (note: must set current directory, then).
+
+(define traverse%
+  (class object%
+    (init config
+          main-catalog
+          other-catalogs
+          recorders
+          label)
+    (super-new)
+
+    (field [check-report ;; (Listof Symbol)
+            (hash-ref config 'check-report)]
+           [follow-links? ;; Boolean
+            (hash-ref config 'follow-links?)]
+           [ignore-unreadable? ;; Boolean
+            (hash-ref config 'ignore-unreadable?)]
+           [trust-mtime? ;; Boolean
+            (hash-ref config 'trust-mtime?)]
+           [trust-dir-b2sum? ;; Boolean
+            (hash-ref config trust-dir-b2sum?)]
+           [dir-b2sum-files ;; (Listof PathElem)
+            (map string->path (hash-ref config 'dir-b2sum-files))]
+           [read-b2sum-files? ;; Boolean
+            (hash-ref config 'read-b2sum-files?)]
+           [excludes ;; (Listof (U PathElem Regexp))
+            (map (lambda (v) (if (string? v) (string->path v) v))
+                 (hash-ref config 'excludes))])
+
+    ;; current-cache : Parameter of B2Hash
+    ;; Populated from "dir.b2sum" files.
+    (define current-cache (make-parameter (hash)))
+
+    ;; ----------------------------------------
+
+    ;; traverse-path-root : Path -> Void
+    (define/public (traverse-path-root path)
+      (traverse-path path))
+
+    ;; traverse-path : Path -> Void
+    (define/public (traverse-path path)
+      (cond [(and (not follow-links?) (link-exists? path))
+             (void)]
+            [(directory-exists? path)
+             (cond [(path-permits? path '(read execute))
+                    (traverse-directory path)]
+                   [else (unreadable 'directory path)])]
+            [(file-exists? path)
+             (cond [(path-permits? path '(read))
+                    (traverse-file path)]
+                   [else (unreadable 'file path)])]
+            [else (unreadable 'path path)]))
+
+    ;; traverse-directory : Path -> Void
+    (define/public (traverse-directory dir)
+      (define entries (directory-list dir #:build? #f))
+      (define b2sum-file (get-dir-b2sum-file entries))
+      (define new-cache
+        (cond [b2sum-file
+               (define b2sum-path (build-path dir b2sum-file))
+               (define mtime (file-or-directory-modify-seconds b2sum-path))
+               (define b2entries (read-b2sum-file b2sum-path dir))
+               (b2hash-merge (current-cache) mtime b2entries)]
+              [else (current-cache)]))
+      (parameterize ((current-cache new-cache))
+        (traverse-directory* dir entries)))
+
+    ;; traverse-directory* : Path (Listof PathElem) -> Void
+    (define/public (traverse-directory* dir entries)
+      (for ([entry (in-list entries)] #:unless (exclude? dir entry))
+        (traverse-path (build-path dir entry))))
+
+    ;; traverse-file : Path -> Void
+    (define/public (traverse-file path)
+      (when (and read-other-b2sum-files?
+                 (regexp-match? #rx#"[.]b2sum$" path)
+                 (not (member (file-name-from-path path) dir-b2sum-files)))
+        (log-b2cat-debug "catalog-file: including b2sum file: ~e" path)
+        (traverse-b2sum-file path))
+      (traverse-normal-file path))
+
+    ;; traverse-normal-file : Path -> Void
+    (define/public (traverse-normal-file path)
+      ;; for catalog: get now-info (read from db, cache, fs); write to db
+      ;; for record: get now-info (read from db, cache, fs): write to b2sum file
+      ;; for scan: get now-info (read from db, cache, fs): compare to *auth*
+      ;; - for catalog and normal scan, auth is db
+      ;; - for record, auth is old b2sum file
+      (define old-info (get-old-fileinfo path))
+      (define now-info (get-fileinfo path))
+      (report-difference path old-info now-info)
+      (record-fileinfo path now-info))
+
+    ;; traverse-b2sum-file : Path -> Void
+    (define/public (traverse-b2sum-file b2filepath)
+      (log-b2cat-debug "traverse-b2sum: processing ~e" b2filepath)
+      (define now-mtime (file-or-directory-modify-seconds b2filepath))
+      (unless (and trust-mtime?
+                   (let ([rec-info (get-main-catalog-fileinfo b2filepath)])
+                     (and rec-info (>= (fileinfo-mtime rec-info) now-mtime))))
+        (define entries (read-b2sum-file b2filepath #f))
+        (clear-b2file b2filepath)
+        (for ([entry (in-list entries)])
+          (match-define (list lineno subpath b2) entry)
+          (log-b2cat-debug "b2sum entry: ~e > ~e" b2filepath subpath)
+          (update-fileinfo (b2line b2filepath subpath) (fileinfo now-mtime b2)))))
+
+    ;; ----------------------------------------
+
+    ;; report-change : Path (U FileInfo #f) FileInfo -> Void
+    (define/public (report-change path rec-info now-info)
+      (define (found-case unknown none one multi)
+        (define n (send main-catalog get-b2-count))
+        (case n [(#f) unknown] [(0) none] [(1) one] [else multi]))
+      (define mode (fileinfo-change rec-info now-info found-case #:path path))
+      (report-status path mode))
+
+    ;; report-status : Path Symbol -> Void
+    (define/public (report-status path mode)
+      (match (assoc status report-mode-table)
+        [(list _ indicator submodes _)
+         (cond [(memq mode report-modes)
+                (printf "~a ~a\n" indicator path)]
                [else
-                (log-b2cat-error "unreadable directory: ~e" path)
-                (void)])]
-        [(file-exists? path)
-         (cond [(path-permits? path '(read))
-                (catalog-file path)]
-               [else
-                (log-b2cat-error "unreadable file: ~e" path)
-                (void)])]
-        [else (error 'catalog-path "path does not exist: ~e" path)]))
+                (for ([submode (in-list submodes)])
+                  (report-status path submode))])]
+        [#f (error 'b2cat "internal error: invalid report mode: ~e" mode)]))
 
-;; catalog-directory : Path -> Void
-(define (catalog-directory dir)
-  (define entries (directory-list dir #:build? #f))
-  (cond [(get-dir-b2sum-file entries)
-         => (lambda (b2sum-file)
-              (call/b2sum (build-path dir b2sum-file) dir
-                          (lambda () (catalog-directory* dir entries))))]
-        [else (catalog-directory* dir entries)]))
+    ;; ----------------------------------------
 
-;; catalog-directory* : Path (Listof PathElem) -> Void
-(define (catalog-directory* dir entries)
-  (for ([entry (in-list entries)] #:unless (exclude? dir entry))
-    (catalog-path (build-path dir entry))))
+    ;; exclude? : Path PathElem -> Boolean
+    ;; Exclude directory entry from processing?
+    ;; Note: "dir.b2sum" and alternate names always excluded.
+    (define/public (exclude? dir elem)
+      (or (member elem dir-b2sum-files)
+          (for/or ([exclude (in-list excludes)])
+            (cond [(path? exclude) (equal? elem exclude)]
+                  [(byte-regexp? exclude) (regexp-match? exclude elem)]
+                  [else (error 'exclude? "bad: ~e" exclude)]))))
 
-;; catalog-file : Path -> Void
-(define (catalog-file path)
-  (when (and (current-read-b2sum-files?)
-             (regexp-match? #rx#"[.]b2sum$" path)
-             (not (member (file-name-from-path path) (current-dir-b2sum-files))))
-    (log-b2cat-debug "catalog-file: including b2sum file: ~e" path)
-    (catalog-b2sum-file path))
-  (catalog-normal-file path))
+    ;; get-dir-b2sum-file : (Listof PathElement) -> PathElement/#f
+    ;; Get b2sum file for directory contents (if trusted).
+    (define/public (get-dir-b2sum-file entries)
+      (and trust-dir-b2sum?
+           (for/or ([b2sum-file (in-list dir-b2sum-files)])
+             (and (member b2sum-file entries) b2sum-file))))
 
-;; catalog-b2sum-file : Path -> Void
-(define (catalog-b2sum-file b2filepath)
-  (log-b2cat-debug "catalog-b2sum: processing ~e" b2filepath)
-  (define now-mtime (file-or-directory-modify-seconds b2filepath))
-  (define entries (read-b2sum-file b2filepath #f))
-  (for ([entry (in-list entries)])
-    (match-define (list lineno subpath b2) entry)
-    (define joinedpath (catpath-join b2filepath subpath))
-    (match (db-get-fileinfo joinedpath)
-      [(fileinfo rec-mtime rec-b2)
-       (when (> now-mtime rec-mtime)
-         (log-b2cat-debug "catalog-b2sum: update ~e > ~e" b2filepath subpath)
-         (db-set-fileinfo! joinedpath (fileinfo now-mtime b2) #:mode 'update))]
-      [#f
-       (log-b2cat-debug "catalog-b2sum: add ~e > ~e" b2filepath subpath)
-       (db-set-fileinfo! joinedpath (fileinfo now-mtime b2) #:mode 'insert)])))
+    ;; unreadable : Symbol Path -> Void
+    (define/public (unreadable what path)
+      (if ignore-unreadable?
+          (log-b2cat-error "unreadable ~a: ~e" what path)
+          (error 'b2cat "unreadable ~a: ~e" what path)))
 
-;; catalog-normal-file : CompletePath -> Void
-(define (catalog-normal-file path)
-  (define now-mtime (file-or-directory-modify-seconds path))
-  (define (recatalog! #:mode mode #:b2 now-b2)
-    (let ([now-b2 (or now-b2 (file-b2sum path))])
-      (define info (fileinfo now-mtime now-b2))
-      (db-set-fileinfo! path info #:mode mode)))
-  (match (db-get-fileinfo path)
-    [(fileinfo rec-mtime rec-b2)
-     (cond [(and (current-trust-mtime?) (<= now-mtime rec-mtime))
-            (void)]
-           [else
-            (define now-b2 (file-b2sum/cache path now-mtime))
-            (unless (equal? rec-b2 now-b2)
-              (log-b2cat-debug "catalog-file update ~e" path)
-              (recatalog! #:mode 'update #:b2 now-b2))])]
-    [#f
-     (log-b2cat-debug "catalog-file add ~e" path)
-     (recatalog! #:mode 'insert #:b2 (file-b2sum/cache path now-mtime))]))
+    ;; ----------------------------------------
 
-;; call/b2sum : Path Path/#f (-> X) -> X
-(define (call/b2sum b2sum-path dirprefix proc)
-  (define mtime (file-or-directory-modify-seconds b2sum-path))
-  (define b2entries (read-b2sum-file b2sum-path dirprefix))
-  (define new-b2hash (b2hash-merge (current-b2hash) mtime b2entries))
-  (parameterize ((current-b2hash new-b2hash)) (proc)))
+    ;; update-fileinfo : CatPath FileInfo -> Void
+    (define/public (update-fileinfo cpath info)
+      (for ([recorder (in-list recorders)])
+        (send recorder set-fileinfo cpath info)))
+
+    ;; clear-b2file : Path -> Void
+    (define/public (clear-b2file b2filepath)
+      (for ([recorder (in-list recorders)])
+        (send recorder clear-b2file b2filepath)))
+
+    ;; get-fileinfo : Path -> FileInfo
+    ;; Use db and cache (as configured), and fs.
+    (define/public (get-fileinfo path)
+      (define now-mtime (file-or-directory-modify-seconds path))
+      (define rec-info (and trust-mtime (get-catalogs-fileinfo path)))
+      (or (and rec-info (>= (fileinfo-mtime rec-info) now-mtime) rec-info)
+          (fileinfo now-mtime (file-b2sum path))))
+
+    ;; get-catalogs-fileinfo : Path -> (U FileInfo #f)
+    ;; Use cache and all provided catalogs.
+    (define/public (get-catalogs-fileinfo path)
+      (for/fold ([info (b2hash-get-fileinfo (current-cache) path)])
+                ([catalog (in-list (cons main-catalog other-catalogs))])
+        (fileinfo-newest info (send catalog get-fileinfo path))))
+
+    ;; get-main-catalog-fileinfo : Path -> (U FileInfo #f)
+    (define/public (get-main-catalog-fileinfo path)
+      (send main-catalog get-fileinfo path))
+    ))
+
+;; ----------------------------------------
+;; Catalog -- read-only interface to catalog
+
+(define catalog<%>
+  (interface ()
+    get-fileinfo    ;; Path -> (U FileInfo #f)
+    get-b2-count    ;; B2 -> (U Nat #f), #f means not available/applicable
+    ))
+
+(define db-catalog%
+  (class object%
+    (init-field db
+                label
+                use-complete-path?)
+    (super-new)
+
+    ;; get-fileinfo : Path -> (U FileInfo #f)
+    (define/public (get-fileinfo path)
+      (define abspath (if use-complete-path? (path->complete-path path) path))
+      (match (query-maybe-row db
+               "SELECT mtime, b2 FROM b2sums WHERE label = ? AND path = ?"
+               label (path->bytes abspath))
+        [(vector mtime b2bs) (fileinfo mtime (bytes->b2 b2bs))]
+        [#f #f]))
+
+    ;; get-b2-count : B2 -> Nat
+    (define/public (get-b2-count b2)
+      (query-rows db "SELECT COUNT(*) FROM b2sums WHERE b2 = ?" (b2->bytes b2)))
+
+    ;; lookup-b2 : B2 -> (Listof (vector Bytes Bytes))
+    (define/public (lookup-b2 b2)
+      (query-rows db "SELECT label, path FROM b2sums WHERE b2 = ?" (b2->bytes b2)))
+    ))
+
+;; used for initial contents of dir.b2sum
+(define b2hash-catalog%
+  (class object%
+    (init-field b2hash)
+    (super-new)
+
+    ;; get-fileinfo : Path -> (U FileInfo #f)
+    (define/public (get-fileinfo path)
+      (hash-ref b2hash path #f))
+
+    ;; get-b2-count : B2 -> #f
+    ;; Information not available/applicable.
+    (define/public (get-b2-count b2) #f)
+    ))
+
+;; ----------------------------------------
+;; Recorder -- write-only interface to catalog
+
+(define recorder<%>
+  (interface ()
+    initialize      ;; -> Void
+    update-fileinfo ;; CatPath FileInfo -> Void
+    clear-b2file    ;; Path -> Void
+    commit          ;; -> Void
+    ))
+
+(define db-recorder%
+  (class object%
+    (init-field db label)
+    (super-new)
+
+    (define/public (initialize)
+      (start-transaction db))
+
+    (define/public (update-fileinfo cpath info)
+      (match-define (fileinfo mtime b2) info)
+      (query-exec db
+        "INSERT OR REPLACE INTO b2sums (label, path, mtime, b2) VALUES (?,?,?,?)"
+        label (catpath->bytes cpath) mtime (b2->bytes b2)))
+
+    (define/public (clear-b2file path)
+      (define path0 (bytes-append (path->bytes path) #"\0"))
+      (query-exec db
+        "DELETE FROM b2sums WHERE label = ? AND substr(path,1,?) = ?"
+        label (bytes-length path0) path0))
+
+    (define/public (commit)
+      (commit-transaction db))
+    ))
+
+(define file-recorder%
+  (class object%
+    (init-field out-file)
+    (super-new)
+
+    (define entries null) ;; (Listof (cons Path B2))
+
+    (define/public (initialize)
+      (define can-write/create-file?
+        ;; This is not perfect: it will be fooled by special files or changes.
+        ;; But it's good enough to catch errors in the common case.
+        (cond [(file-exists? out-file)
+               (path-permits? out-file '(read write))]
+              [(directory-exists? out-file) #f]
+              [else (path-permits? (path-only out-file) '(read write execute))]))
+      (unless can-write/create-file?
+        (error 'b2cat "output file is not writable: ~a" out-file)))
+
+    (define/public (update-fileinfo cpath info)
+      (match cpath
+        [(? path? path)
+         (set! entries (cons (cons path (fileinfo-b2 info)) entries))]
+        [(b2line b2file subpath) (void)]))
+
+    (define/public (clear-b2file path)
+      (void))
+
+    (define/public (commit)
+      (call-with-output-file* out-file
+        #:exists 'truncate/replace
+        (lambda (out)
+          (for ([entry (in-list (reverse entries))])
+            (match-define (cons path b2) entry)
+            (fprintf out "~a  ~a\n" b2 path)))))
+    ))
+
+;; ----------------------------------------
+;; Reporting differences between catalog and filesystem
+
+(define report-mode-table
+  '(;; Detail
+    (unmodified/found   "==" (unmodified found)   #t)
+    (modified/found     "=!" (modified found)     #t)
+    (modified/not-found "+!" (modified not-found) #f)
+    (new/found          "=+" (new found)          #t)
+    (new/not-found      "++" (new not-found)      #f)
+    ;; Content
+    (found              "= " () #t)
+    (not-found          "+ " () #f)
+    ;; Path
+    (unmodified         " =" () #f)
+    (modified           " !" () #f)
+    (new                " +" () #f)))
+
+;; get-report-status : (U FileInfo #f) FileInfo (-> Symbol) -> Symbol
+(define (get-report-status rec-info now-info found-case #:path [path #f])
+  (match now-info
+    [(fileinfo now-mtime now-b2)
+     (match rec-info
+       [(fileinfo rec-mtime rec-b2)
+        (when (> rec-mtime now-mtime)
+          (log-b2cat-error "recorded mtime later than current mtime for ~a"
+                           (or path "<unknown path>")))
+        (if (b2=? now-b2 rec-b2)
+            'unmodified/found
+            (found-case 'modified
+                        'modified/not-found
+                        'modified/found
+                        'modified/found))]
+       [#f (found-case 'new
+                       'new/not-found
+                       'new/found
+                       'new/found)])]))
+
+;; ============================================================
+
+;; path-permits? : Path (Listof Symbol) -> Boolean
+(define (path-permits? path need-perms)
+  (define path-perms
+    (with-handlers ([exn:fail:filesystem? (lambda (e) '())])
+      (file-or-directory-permissions path)))
+  (for/and ([p (in-list need-perms)]) (and (memq p path-perms) #t)))
+
+;; file-b2sum : CompletePath -> String
+(define (file-b2sum path)
+  (define out (open-output-bytes))
+  (unless (parameterize ((current-output-port out))
+            (system* "/usr/bin/b2sum" path))
+    (error 'file-b2sum "failed: ~e" path))
+  (define b2 (get-output-bytes out #f 0 B2HEXLEN))
+  (unless (b2? b2) (error 'b2cat "invalid output from b2sum command"))
+  b2)
 
 ;; read-b2sum-file : Path Path/#f -> (Listof (list Nat Path String))
 (define (read-b2sum-file filepath basedir #:on-error [on-error #f])
@@ -531,248 +823,3 @@ EOF
            (define subpath (simplify-path subpath2 #f))
            (cons (list lineno subpath b2) acc)]
           [else (begin (handle-error lineno line) acc)])))
-
-;; path-permits? : Path (Listof Symbol) -> Boolean
-(define (path-permits? path need-perms)
-  (define path-perms
-    (with-handlers ([exn:fail:filesystem? (lambda (e) '())])
-      (file-or-directory-permissions path)))
-  (for/and ([p (in-list need-perms)]) (and (memq p path-perms) #t)))
-
-;; file-b2sum/cache : Path Integer -> B2
-(define (file-b2sum/cache path now-mtime)
-  (or (b2hash-get-b2 path now-mtime)
-      (file-b2sum path)))
-
-;; file-b2sum : CompletePath -> String
-(define (file-b2sum path)
-  (define out (open-output-bytes))
-  (unless (parameterize ((current-output-port out))
-            (system* "/usr/bin/b2sum" path))
-    (error 'file-b2sum "failed: ~e" path))
-  (get-output-bytes out #f 0 B2HEXLEN))
-
-;; ----------------------------------------
-;; Check -- read filesystem & db, compare
-
-;; Paths are relative to current directory.
-
-;; check-path-root : Path -> Void
-(define (check-path-root path)
-  (call/delayed-report
-   (lambda ()
-     (define found? (check-path path))
-     (report-check (if found? 'tree-found 'tree-not-found) path))))
-
-;; check-path : Path -> Boolean
-(define (check-path path)
-  (cond [(and (not (current-follow-links?)) (link-exists? path))
-         #t]
-        [(directory-exists? path)
-         (cond [(path-permits? path '(read execute))
-                (check-directory path)]
-               [else
-                (unless (current-ignore-unreadable?)
-                  (log-b2cat-error "unreadable directory: ~e" path))
-                #t])]
-        [(file-exists? path)
-         (cond [(path-permits? path '(read))
-                (check-file path)]
-               [else
-                (unless (current-ignore-unreadable?)
-                  (log-b2cat-error "unreadable file: ~e" path))
-                #t])]
-        [else (error 'check-path "path does not exist: ~e" path)]))
-
-;; check-directory : Path -> Boolean
-(define (check-directory dir)
-  (define entries (directory-list dir #:build? #f))
-  (cond [(get-dir-b2sum-file)
-         => (lambda (b2sum-file)
-              (define b2sum-path (build-path dir b2sum-file))
-              (call/b2sum b2sum-path dir (lambda () (check-directory* dir entries))))]
-        [else (check-directory* dir entries)]))
-
-;; check-directory* : Path (Listof PathElem) -> Boolean
-(define (check-directory* dir entries)
-  (call/delayed-report
-   (lambda ()
-     (for ([entry (in-list entries)] #:unless (exclude? entry))
-       (define path (build-path dir entry))
-       (define found? (check-path path))
-       (report-check (if found? 'tree-found 'tree-not-found) path)))))
-
-;; check-file : Path -> Boolean
-(define (check-file path)
-  ;; (log-b2cat-debug "checking file ~a" path)
-  (define file-mtime (file-or-directory-modify-seconds path))
-  (define now-fi (or (b2hash-get-fileinfo path file-mtime)
-                     (fileinfo file-mtime (file-b2sum path))))
-  (define rec-fi (db-get-fileinfo (simplify-path (path->complete-path path) #f)))
-  (define (get-found?) (pair? (db-lookup-b2 (fileinfo-b2 now-fi))))
-  (define status (fileinfo-change rec-fi now-fi get-found? #:path path))
-  (report-check status path))
-
-;; fileinfo-change : (U FileInfo #f) FileInfo (-> Boolean) -> Symbol
-(define (fileinfo-change rec-fi now-fi get-found? #:path [path #f])
-  (match now-fi
-    [(fileinfo now-mtime now-b2)
-     (match rec-fi
-       [(fileinfo rec-mtime rec-b2)
-        (when (> rec-mtime now-mtime)
-          (log-b2cat-error "recorded mtime later than current mtime for ~a"
-                           (or path "<unknown path>")))
-        (cond [(b2=? now-b2 rec-b2) 'unmodified]
-              [(get-found?) 'modified/found]
-              [else 'modified/not-found])]
-       [#f
-        (cond [(get-found?) 'new/found]
-              [else 'new/not-found])])]))
-
-;; Delayed Reporting
-
-;; current-delayed-found : Parameter of (Listof (Boxof (U #f (Listof Path))))
-(define current-delayed-found (make-parameter null))
-
-;; call/delayed-report : (-> Void) -> Boolean
-(define (call/delayed-report proc)
-  (define b (box null))
-  (parameterize ((current-delayed-found (cons b (current-delayed-found))))
-    (proc)
-    (and (unbox b) #t)))
-
-(define (flush-delayed-found!)
-  (define report? (memq 'tree-found (current-check-report)))
-  (for ([b (in-list (reverse (current-delayed-found)))])
-    (define rfound (unbox b))
-    (when rfound
-      (when report?
-        (for ([found (in-list (reverse rfound))])
-          (report-check* 'tree-found found))))
-    (set-box! b #f)))
-
-(define (report-check mode path)
-  (case mode
-    [(tree-found)
-     (define b (car (current-delayed-found)))
-     (define rfound (unbox b))
-     (cond [rfound (begin (set-box! b (cons path rfound)) #t)]
-           [else (report-check* 'tree-found path)])]
-    [(tree-not-found)
-     (begin (flush-delayed-found!) #f)]
-    [else (report-check* mode path)]))
-
-(define (report-check* mode path)
-  (match (assoc mode report-modes)
-    [(list _ indicator submodes found?)
-     (cond [(memq mode (current-check-report))
-            (define dir-suffix?
-              (and (memq mode '(tree-found tree-not-found))
-                   (not (regexp-match? #rx"/$" path))
-                   (directory-exists? path)))
-            (printf "~a ~a~a\n" indicator path (if dir-suffix? "/" ""))]
-           [else
-            ;; Note: want to execute all submodes, avoid short-circuit
-            (for/fold ([found? #f]) ([submode (in-list submodes)])
-              (or (report-check* mode path) found?))])]
-    [#f (error 'report-check* "invalid mode: ~e" mode)]))
-
-(define report-modes
-  '(;; Detail
-    (unmodified/found   "==" (unmodified found)   #t)
-    (modified/found     "=!" (modified found)     #t)
-    (modified/not-found "+!" (modified not-found) #f)
-    (new/found          "=+" (new found)          #t)
-    (new/not-found      "++" (new not-found)      #f)
-    ;; Tree Content
-    (tree-found         "= " () #t)
-    (tree-not-found     "+ " () #f)
-    ;; Content
-    (found              "= " () #t)
-    (not-found          "+ " () #f)
-    ;; Path
-    (unmodified         " =" () #f)
-    (modified           " !" () #f)
-    (new                " +" () #f)))
-
-;; ----------------------------------------
-;; Record -- write to filesystem (read from db)
-
-(define current-progress-port (make-parameter #f))
-(define current-record-report (make-parameter '(add same update)))
-
-;; record-b2sum : Path/#f -> Void
-;; If b2sum-file is #f, try to choose from directory contents.
-;; Works on current directory.
-(define (record-b2sum b2sum-file0)
-  (define entries (directory-list (current-directory) #:build? #f))
-  (define b2sum-file
-    (or b2sum-file0
-        (get-dir-b2sum-file entries)
-        (let ([fs (current-dir-b2sum-files)]) (and (pair? fs) (car fs)))))
-  (define in-mtime
-    (if (file-exists? b2sum-file) (file-or-directory-modify-seconds b2sum-file) 0))
-  (define b2entries
-    (if (file-exists? b2sum-file) (read-b2sum-file b2sum-file #f) null))
-  (define new-b2hash (b2hash-merge (current-b2hash) in-mtime b2entries))
-  (parameterize ((current-b2hash new-b2hash))
-    (call-with-output-file b2sum-file #:exists 'truncate/replace
-      (lambda (out)
-        (parameterize ((current-output-port out))
-          (for ([entry (in-list entries)]
-                #:when (and (not (equal? entry b2sum-file))
-                            (not (exclude? (current-directory) entry))))
-            (record-path entry)))))))
-
-;; record-path : Path -> Void
-(define (record-path path)
-  (cond [(and (not (current-follow-links?)) (link-exists? path))
-         (void)]
-        [(directory-exists? path)
-         (cond [(path-permits? path '(read execute))
-                (record-directory path)]
-               [else
-                (log-b2cat-error "unreadable directory: ~e" path)
-                (void)])]
-        [(file-exists? path)
-         (cond [(path-permits? path '(read))
-                (record-file path)]
-               [else
-                (log-b2cat-error "unreadable file: ~e" path)
-                (void)])]
-        [else (error 'record-path "path does not exist: ~e" path)]))
-
-;; record-directory : Path -> Void
-(define (record-directory dir)
-  (define entries (directory-list dir #:build? #f))
-  ;; FIXME: option to extend b2hash with local dir-b2sum files?
-  ;; FIXME: option to exclude files listed in sub-dir-b2sum files?
-  (for ([entry (in-list entries)] #:unless (exclude? entry))
-    (record-path (build-path dir entry))))
-
-;; record-file : Path -> Void
-(define (record-file path)
-  (define now-mtime (file-or-directory-modify-seconds path))
-  (match (hash-ref (current-b2hash) path #f)
-    [(fileinfo rec-mtime rec-b2)
-     (cond [(and (current-trust-mtime?)
-                 (>= rec-mtime now-mtime))
-            ;; Note: rec-mtime might be from this file or from b2sum file
-            (record! path rec-b2 'same)]
-           [else
-            (define now-b2 (file-b2sum path))
-            (record! path now-b2 (if (equal? rec-b2 now-b2) 'same 'update))])]
-    [#f (record! path (file-b2sum path) 'add)]))
-
-;; record! : Path String Symbol -> Void
-(define (record! path b2 mode)
-  (printf "~a  ~a\n" b2 path)
-  (flush-output)
-  (let ([out (current-progress-port)])
-    (when (and out (memq mode (current-record-report)))
-      (define indicator
-        (case mode
-          [(add) "+"]
-          [(same) "="]
-          [(update) "!"]))
-      (fprintf out "~a ~a\n" indicator path))))
