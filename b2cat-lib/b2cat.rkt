@@ -2,12 +2,16 @@
 
 #lang racket/base
 (require racket/match
+         racket/class
          racket/system
          racket/cmdline
          racket/pretty
          racket/path
          db/base
          db/sqlite3)
+
+(define B2CAT-VERSION "0.1")
+(define SCHEMA-VERSION 1)
 
 (define-logger b2cat)
 
@@ -49,31 +53,20 @@ EOF
     (current-command-line-arguments))))
 
 (define (run-command args)
-  (match args
-    [(list* "catalog" rest)
-     (run-catalog rest)]
-    [(list* "uncatalog" rest)
-     (run-uncatalog rest)]
-    [(list* "record" rest)
-     (run-record rest)]
-    [(list* "check" rest)
-     (run-check rest)]
-    [(list* "dump-catalog" rest)
-     (run-dump-catalog rest)]
-    [(list* (or "-h" "--help") rest)
-     (show-usage)]
-    [(list* subcommand rest)
-     (if (regexp-match? #rx"^-" subcommand)
-         (raise-user-error "missing subcommand")
-         (raise-user-error (format "unrecognised subcommand: ~e" subcommand)))]
-    [else
-     (raise-user-error (format "missing subcommand"))]))
-
-(define (show-usage)
-  (write-string usage-text))
+  (command-line
+   #:argv args
+   #:args (subcommand . option-or-argument)
+   (define run-subcommand
+     (hash-ref subcommands-table subcommand #f))
+   (unless run-subcommand
+     (raise-user-error (format "unrecognized subcommand: ~s" subcommand)))
+   (run-subcommand option-or-argument)))
 
 (define (make-program-name subcommand)
-  (format "b2db.rkt ~a" subcommand))
+  (format "b2cat ~a" subcommand))
+
+(define (run-help args)
+  (printf "~a" usage-text))
 
 (define (run-catalog args)
   (define the-label #"")
@@ -81,26 +74,56 @@ EOF
    #:program (make-program-name "catalog")
    #:argv args
    #:once-each
-   [("-x" "--exclude")
-    regexp
-    "Exclude files and directories matching regular expression"
-    (current-exclude (cons (pregexp regexp) (current-exclude)))]
-   [("--xh" "--exclude-hidden")
-    "Exclude hidden files and directories"
-    (current-exclude (cons dotfile-rx (current-exclude)))]
    [("-l" "--label")
     label "Set label for catalog entries"
     (set! the-label (string->bytes/utf-8 label))]
    #:args file-or-directory
-   (define db (open-db 'create))
-   (define roots file-or-directory)
-   (parameterize ((current-db db)
-                  (current-label the-label))
-     (db-init!)
-     (for ([path (in-list roots)])
-       (define cpath (path->complete-path (string->path path)))
-       (catalog-path (simplify-path cpath #f))))
-   (disconnect db)))
+   (define paths (map string->path file-or-directory))
+   (when (null? paths)
+     (eprintf "b2cat: no paths given\n"))
+   (when (> (length paths) 1)
+     (unless (equal? the-label #"")
+       (error 'b2cat "multiple paths given with label")))
+   (catalog-paths the-label paths (get-base-config))))
+
+(define (run-record args)
+  (define in-file #f)
+  (define out-file #f)
+  (command-line
+   #:argv args
+   #:once-each
+   [("-i" "--input")
+    input-file "Read initial b2sum entries from file"
+    (set! in-file input-file)]
+   [("-o" "--output")
+    output-file "Write b2sum entries to given file"
+    (set! out-file output-file)]
+   #:args (directory)
+   (define dirp (simplify/complete-path directory))
+   (define in-path (and in-file (simplify/complete-path in-file)))
+   (define out-path (and out-file (simplify/complete-path out-file)))
+   (when in-path
+     (unless (file-exists? in-path)
+       (error 'b2cat-record "input file does not exist: ~e" in-file)))
+   (when out-path
+     (define can-write/create-file?
+       ;; This is not perfect: it will be fooled by special files or changes.
+       ;; But it's good enough to catch errors in the common case.
+       (cond [(file-exists? out-path)
+              (path-permits? out-path '(read write))]
+             [(directory-exists? out-path) #f]
+             [else (path-permits? (path-only out-path) '(read write execute))]))
+     (unless can-write/create-file?
+       (error 'b2cat-record "output file is not writable: ~a" out-file)))
+   (record-dir dirp in-path out-path (get-base-config))))
+
+(define (run-check args)
+  (command-line
+   #:program (make-program-name "check")
+   #:argv args
+   #:args file-or-directory
+   (define paths (map string->path file-or-directory))
+   (check-paths paths (get-base-config))))
 
 (define (run-uncatalog args)
   (define the-label #"")
@@ -109,83 +132,36 @@ EOF
    #:program (make-program-name "uncatalog")
    #:argv args
    #:once-each
-   [("--dry-run") "Do not delete entries" (set! dry-run? #t)]
    [("-l" "--label")
     label "Set label for catalog entries"
     (set! the-label (string->bytes/utf-8 label))]
+   [("--dry-run")
+    "Do not delete entries"
+    (set! dry-run? #t)]
    #:args file-or-directory
-   (define db (open-db 'create))
-   (define roots file-or-directory)
-   (parameterize ((current-db db)
-                  (current-label the-label))
-     (db-init!)
-     (for ([root (in-list roots)])
-       (define path (simplify-path (path->complete-path root) #f))
-       (uncatalog-path path #:dry-run? dry-run?)))))
-
-(define (run-check args)
-  (command-line
-   #:program (make-program-name "check")
-   #:argv args
-   #:once-any
-   [("--rd" "--report-detail") "Report both content and path status (default)"
-                               (current-check-report report:detail)]
-   [("--rc" "--report-content") "Report content status"
-                                (current-check-report report:content)]
-   [("--rp" "--report-path") "Report path status"
-                             (current-check-report report:path)]
-   #:args file-or-directory
-   (define db (open-db 'create))
-   (parameterize ((current-db db))
-     (db-init!)
-     (for ([root (in-list file-or-directory)])
-       #;(define path1 (path->complete-path root))
-       (define path (simplify-path root #f))
-       (define found? (check-path path))
-       (when found?
-         (report-check 'found-tree path))))
-   (disconnect db)))
-
-(define (run-record args)
-  (define the-b2sum-file #f)
-  (command-line
-   #:argv args
-   #:once-each
-   [("-p" "--progress")
-    "Show progress"
-    (current-progress-port (current-output-port))]
-   [("--name") b2sum-file
-    "Name of b2sum file (default: 'dir.b2sum')"
-    (let ([name (string->path b2sum-file)])
-      (unless (path-element? name)
-        (raise-user-error "invalid name: ~s" b2sum-file))
-      (set! the-b2sum-file name))]
-   [("--xh" "--exclude-hidden")
-    "Exclude hidden files and directories"
-    (current-exclude (cons dotfile-rx (current-exclude)))]
-   #:args directory
-   (define dirs directory)
-   (for ([dir (in-list dirs)])
-     (unless (directory-exists? dir)
-       (raise-user-error "directory does not exist: ~a" dir))
-     (parameterize ((current-directory dir))
-       (record-b2sum the-b2sum-file)))))
+   (define paths (map string->path file-or-directory))
+   (uncatalog-paths the-label paths #:dry-run? dry-run?)))
 
 (define (run-dump-catalog args)
   (command-line
    #:argv args
    #:args ()
-   (define db (open-db 'read-only))
-   (parameterize ((current-db db))
-     (pretty-write
-      (query-rows (get-db 'dump-catalog)
-        (select #:from b2sums #:values prefix path mtime b2
-                #:order-by prefix path))))
-   (disconnect db)))
+   (dump-catalog)))
+
+(define subcommands-table
+  (hash "catalog" run-catalog
+        "record" run-record
+        "check" run-check
+        "uncatalog" run-uncatalog
+        "dump-catalog" run-dump-catalog
+        "help" run-help))
 
 
 ;; ============================================================
 ;; Data
+
+(define (simplify/complete-path path)
+  (simplify-path (path->complete-path path) #f))
 
 ;; Label = Bytes
 ;; Represents a medium in which a catalogued path is located.
@@ -205,7 +181,7 @@ EOF
     [(? path? path)
      (path->bytes path)]
     [(b2line b2file subpath)
-     (bytes-append (path->bytes b2fil2) #"\0" (path->bytes subpath))]))
+     (bytes-append (path->bytes b2file) #"\0" (path->bytes subpath))]))
 
 ;; bytes->catpath : Bytes -> CatPath
 (define (bytes->catpath bs)
@@ -267,7 +243,7 @@ EOF
 
 ;; fileinfo-newest : (U FileInfo #f) ... -> (U FileInfo #f)
 (define (fileinfo-newest . infos)
-  (for/fold ([newest #f]) ([info (in-list info)])
+  (for/fold ([newest #f]) ([info (in-list infos)])
     (cond [(not info) newest]
           [(not newest) info]
           [(> (fileinfo-mtime info) (fileinfo-mtime newest)) info]
@@ -296,16 +272,11 @@ EOF
 ;; ============================================================
 ;; Configuration
 
-(define report:detail '(unmodified
-                        modified/found modified/not-found
-                        new/found new-not-found))
-(define report:content '(found not-found))
-(define report:path '(unmodified modified new))
+(define (get-base-config)
+  ;; FIXME: read prefs file
+  (get-default-config))
 
-(define dotfile-rx #rx#"^[.]")
-
-
-(define default-config
+(define (get-default-config)
   (hasheq
    ;; Location of DB file. If db-file is absolute, db-path-base is ignored.
    'db-path-base 'pref-dir
@@ -343,17 +314,54 @@ EOF
    'excludes null
    ))
 
-;; resolve-db-path : String Symbol -> CompletePath
-(define (resolve-db-path file-str base)
-  (define file (string->path file-str))
+;; config-open-db : Config -> (U DB #f)
+;; If read-only, allowed to return #f if db does not exist.
+(define (config-open-db config
+                        #:read-only? [read-only? #f]
+                        #:allow-none? [allow-none? #f])
+  (define db-path (config-resolve-db-path config))
+  (cond [(and allow-none? (not (file-exists? db-path)))
+         #f]
+        [else
+         (define mode (if read-only? 'read-only 'create))
+         (define db (sqlite3-connect #:database db-path #:mode mode))
+         (db-check/init db read-only?)
+         db]))
+
+;; config-resolve-db-path : Config -> CompletePath
+(define (config-resolve-db-path config)
+  (define file (string->path (hash-ref config 'db-file)))
   (cond [(complete-path? file) file]
-        [else (build-path (find-system-path base) file)]))
+        [else (let ([base (hash-ref config 'db-path-base)])
+                (build-path (find-system-path base) file))]))
 
+(define report:detail '(unmodified
+                        modified/found modified/not-found
+                        new/found new-not-found))
+(define report:content '(found not-found))
+(define report:path '(unmodified modified new))
 
+(define dotfile-rx #rx#"^[.]")
 
 
 ;; ============================================================
 ;; Database
+
+;; b2cat table: stores metadata (eg, schema version)
+;; - key : TEXT
+;; - value : ANY
+
+;; dirs table: stores dir entries, to detect missing files/subdirs
+;; - label : BLOB
+;; - path : BLOB -- simplified, with trailing "/" char
+;; - entries : BLOB -- NUL-separated path elements
+;;     Only non-excluded entries are included.
+
+;; files table: stores file info
+;; - label : BLOB
+;; - path : BLOB -- simplified; absolute if label is empty
+;; - mtime : INTEGER -- modify time in seconds
+;; - b2 : BLOB -- blake2-512 hash (raw 64 bytes, not hex-encoded)
 
 (define (open-db db-path [mode 'read-only])
   (sqlite3-connect #:mode mode #:database db-path))
@@ -368,10 +376,34 @@ EOF
      " mtime INTEGER NOT NULL, b2 BLOB NOT NULL,"
      " PRIMARY KEY (label, path))"))
   (query-exec db
+    (string-append
+     "CREATE TABLE dirs ("
+     " label BLOB NOT NULL, path BLOB NOT NULL,"
+     " entries BLOB NOT NULL,"
+     " PRIMARY KEY (label, path))"))
+  (query-exec db
     "CREATE INDEX files_b2 ON files (b2)")
-  (db-set-meta db "schema version" 1)
-  (db-set-meta db "b2cat version" "0.1")
+  (db-set-meta db "schema version" SCHEMA-VERSION)
+  (db-set-meta db "b2cat version" B2CAT-VERSION)
   (void))
+
+;; db-check/init : DB -> Void
+;; Checks db, initializes if not already. Error if wrong schema.
+(define (db-check/init db)
+  (cond [(table-exists? db "b2cat")
+         (define (bad) (error 'b2cat "database has invalid schema"))
+         (define schema-version
+           (with-handlers ([exn:fail:sql? (lambda (e) #f)])
+             (db-get-meta db "schema version")))
+         (unless schema-version (bad))
+         (unless (equal? schema-version SCHEMA-VERSION)
+           (error 'b2cat
+                  (string-append "database has invalid schema version"
+                                 "\n  expected: ~e\n  actual: ~e")
+                  SCHEMA-VERSION schema-version))
+         (unless (table-exists? db "files") (bad))
+         (unless (table-exists? db "dirs") (bad))]
+        [else (db-init db)]))
 
 (define (db-get-meta db key)
   (query-maybe-value db
@@ -383,18 +415,27 @@ EOF
     key value))
 
 ;; db-uncatalog : DB Bytes Path -> Void
-(define (db-uncatalog db label rootp)
+;; Note: deletion of path does not delete from parent dir's entries.
+(define (db-uncatalog db label rootp #:dry-run? [dry-run? #f])
   (define root (path->bytes rootp))
-  (define root/ (if (regexp-match? #rx#"/$" root) root (bytes-append root #"/")))
+  (define root/ (bytes-ensure/ root))
   (define root0 (bytes-append root #"\0"))
-  (when #t ;; dry-run?
+  (when dry-run?
+    (pretty-print
+     (query-rows db
+       (string-append
+        "SELECT label, path FROM dirs WHERE label = ? AND path = ?"
+        label root/)))
     (pretty-print
      (query-rows db
        (string-append
         "SELECT label, path FROM files WHERE label = ? AND ("
         "path = ? OR substr(path, 1, ?) = ? OR substr(path, 1, ?) = ?)")
        label root (bytes-length root/) root/ (bytes-length root0) root0)))
-  (unless #f ;; dry-run?
+  (unless dry-run?
+    (query-exec db
+      "DELETE FROM dirs WHERE label = ? AND path = ?"
+      label root/)
     (query-exec db
       "DELETE FROM files WHERE label = ? AND path = ?"
       label root)
@@ -405,54 +446,147 @@ EOF
       "DELETE FROM files WHERE label = ? AND substr(path, 1, ?) = ?"
       label (bytes-length root0) root0)))
 
+;; bytes-ensure/ : Bytes -> Bytes
+;; Ensure bytestring ends with /; add if not already present.
+(define (bytes-ensure/ bs)
+  (if (regexp-match? #rx#"/$" bs) bs (bytes-append bs #"/")))
+
+
+;; ============================================================
+
 ;; ----------------------------------------
 ;; Catalog -- read filesystem, write to db
 
-;; Paths are absolute if label is empty (usual case), but may be relative if
+;; Recorded paths are absolute if label is empty (usual case), but relative if
 ;; label is non-empty (note: must set current directory, then).
+
+(define (catalog-paths label paths config)
+  (define db (config-open-db config))
+  (unless (equal? label #"")
+    ;; Duplicate check to report error early
+    (for ([path (in-list paths)])
+      (unless (directory-exists? path)
+        (error 'b2cat-catalog "not a directory: ~e" path))))
+  (define traverser
+    (new traverser%
+         (config config)
+         (label label)
+         (main-catalog (make-db-catalog db label))
+         (recorders (list (new db-recorder% (db db) (label label))))))
+  (cond [(equal? label #"")
+         (for ([path (in-list paths)])
+           (define abspath (simplify/complete-path path))
+           (send traverser traverse abspath))]
+        [else
+         (for ([path (in-list paths)])
+           (unless (directory-exists? path)
+             (error 'b2cat-catalog "not a directory: ~e" path))
+           (parameterize ((current-directory (simplify-path path #f)))
+             (send traverser traverse (build-path 'same))))])
+  (disconnect db))
 
 ;; ----------------------------------------
 ;; Check -- read filesystem & db, compare
 
 ;; Paths are relative to current directory.
 
+(define (check-paths paths config)
+  (define db (config-open-db config #:read-only? #t #:allow-none? #t))
+  (define traverser
+    (new traverser%
+         (config config)
+         (label #"")
+         (main-catalog (make-db-catalog db))))
+  (for ([path (in-list paths)])
+    (send traverser traverse path))
+  (when db (disconnect db)))
+
 ;; ----------------------------------------
 ;; Record -- write to filesystem (read from db)
 
-#;
-;; record-b2sum : Path/#f -> Void
-;; If b2sum-file is #f, try to choose from directory contents.
-;; Works on current directory.
-(define (record-b2sum b2sum-file0)
-  (define entries (directory-list (current-directory) #:build? #f))
-  (define b2sum-file
-    (or b2sum-file0
-        (get-dir-b2sum-file entries)
-        (let ([fs (current-dir-b2sum-files)]) (and (pair? fs) (car fs)))))
-  (define in-mtime
-    (if (file-exists? b2sum-file) (file-or-directory-modify-seconds b2sum-file) 0))
-  (define b2entries
-    (if (file-exists? b2sum-file) (read-b2sum-file b2sum-file #f) null))
-  (define b2hash (b2hash-merge (hash) in-mtime b2entries))
-  ___)
+;; record-dir : Path Path/#f Path/#f Config -> Void
+(define (record-dir dirpath in-path0 out-path0 config)
+  (define db (config-open-db config #:read-only? #t #:allow-none? #t))
+  (define (default-b2sum-path)
+    (or (let ([entries (directory-list dirpath #:build? #f)]
+              [b2sum-names (hash-ref config 'dir-b2sum-files)])
+          (for/or ([b2sum-name (in-list b2sum-names)])
+            (define b2sum-file (string->path b2sum-name))
+            (and (member b2sum-file entries) (build-path dirpath b2sum-file))))
+        (let ([fs (hash-ref config 'dir-b2sum-files)])
+          (and (pair? fs) (build-path dirpath (car fs))))))
+  (define in-path (or in-path0 (default-b2sum-path)))
+  (define out-path (or out-path0 (default-b2sum-path)))
+  (unless out-path
+    (error 'b2cat-record "cannot determine output file"))
+  (define in-b2hash
+    (cond [(and in-path (file-exists? in-path))
+           (define mtime (file-or-directory-modify-seconds in-path))
+           (define b2entries (read-b2sum-file in-path #f))
+           (b2hash-merge (hash) mtime b2entries)]
+          [else (hash)]))
+  (define traverser
+    (new traverser%
+         (config config)
+         (main-catalog (new b2hash-catalog% (b2hash in-b2hash)))
+         (other-catalogs (if db (list (make-db-catalog db)) null))
+         (recorders (list (new file-recorder% (out-file out-path))))))
+  (parameterize ((current-directory dirpath))
+    (send traverser traverse (build-path 'same)))
+  (when db (disconnect db)))
+
+;; ----------------------------------------
+
+;; uncatalog-paths : Bytes (Listof Path) Config -> Void
+(define (uncatalog-paths label paths config #:dry-run? [dry-run? #f])
+  (define db (config-open-db config #:allow-none? #t))
+  (unless db (log-b2cat-debug "uncatalog: no database"))
+  (when db
+    (call-with-transaction db
+      (lambda ()
+        (for ([path (in-list paths)])
+          (define rootp
+            (let ([path (if (equal? label #"") (path->complete-path path) path)])
+              (simplify-path path #f)))
+          (db-uncatalog db label rootp #:dry-run dry-run?))))
+    (disconnect db)))
+
+;; ----------------------------------------
+
+;; dump-catalog : Config -> Void
+(define (dump-catalog config)
+  (define db (config-open-db config #:read-only? #t #:allow-none? #t))
+  (cond [db
+         (printf "; Directories:\n")
+         (pretty-write
+          (query-rows db
+            "SELECT * FROM dirs ORDER BY label, path"))
+         (printf "\n;Files:\n")
+         (pretty-write
+          (query-rows db
+            "SELECT * FROM files ORDER BY label, path"))
+         (disconnect db)]
+        [else
+         (printf "; Database not initialized\n")]))
+
 
 ;; ============================================================
-;; Traverse
+;; Traverser
 
 ;; Paths are absolute if label is empty (usual case), but may be relative if
 ;; label is non-empty (note: must set current directory, then).
 
-(define traverse%
+(define traverser%
   (class object%
-    (init config
-          main-catalog
-          other-catalogs
-          recorders
-          label)
+    (init-field config
+                main-catalog
+                [other-catalogs null]
+                [recorders null]
+                [label #""])
     (super-new)
 
-    (field [check-report ;; (Listof Symbol)
-            (hash-ref config 'check-report)]
+    (field [traverse-report ;; (Listof Symbol)
+            (hash-ref config 'traverse-report)]
            [follow-links? ;; Boolean
             (hash-ref config 'follow-links?)]
            [ignore-unreadable? ;; Boolean
@@ -463,8 +597,8 @@ EOF
             (hash-ref config trust-dir-b2sum?)]
            [dir-b2sum-files ;; (Listof PathElem)
             (map string->path (hash-ref config 'dir-b2sum-files))]
-           [read-b2sum-files? ;; Boolean
-            (hash-ref config 'read-b2sum-files?)]
+           [read-other-b2sum-files? ;; Boolean
+            (hash-ref config 'read-other-b2sum-files?)]
            [excludes ;; (Listof (U PathElem Regexp))
             (map (lambda (v) (if (string? v) (string->path v) v))
                  (hash-ref config 'excludes))])
@@ -475,9 +609,13 @@ EOF
 
     ;; ----------------------------------------
 
-    ;; traverse-path-root : Path -> Void
-    (define/public (traverse-path-root path)
-      (traverse-path path))
+    ;; traverse : Path -> Void
+    (define/public (traverse path)
+      (for ([recorder (in-list recorders)])
+        (send recorder initialize))
+      (traverse-path path)
+      (for ([recorder (in-list recorders)])
+        (send recorder commit)))
 
     ;; traverse-path : Path -> Void
     (define/public (traverse-path path)
@@ -528,10 +666,10 @@ EOF
       ;; for scan: get now-info (read from db, cache, fs): compare to *auth*
       ;; - for catalog and normal scan, auth is db
       ;; - for record, auth is old b2sum file
-      (define old-info (get-old-fileinfo path))
+      (define old-info (get-main-catalog-fileinfo path))
       (define now-info (get-fileinfo path))
-      (report-difference path old-info now-info)
-      (record-fileinfo path now-info))
+      (report-change path old-info now-info)
+      (update-fileinfo path now-info))
 
     ;; traverse-b2sum-file : Path -> Void
     (define/public (traverse-b2sum-file b2filepath)
@@ -554,14 +692,14 @@ EOF
       (define (found-case unknown none one multi)
         (define n (send main-catalog get-b2-count))
         (case n [(#f) unknown] [(0) none] [(1) one] [else multi]))
-      (define mode (fileinfo-change rec-info now-info found-case #:path path))
+      (define mode (get-fileinfo-change rec-info now-info found-case #:path path))
       (report-status path mode))
 
     ;; report-status : Path Symbol -> Void
     (define/public (report-status path mode)
-      (match (assoc status report-mode-table)
+      (match (assoc mode report-mode-table)
         [(list _ indicator submodes _)
-         (cond [(memq mode report-modes)
+         (cond [(memq mode traverse-report)
                 (printf "~a ~a\n" indicator path)]
                [else
                 (for ([submode (in-list submodes)])
@@ -609,7 +747,7 @@ EOF
     ;; Use db and cache (as configured), and fs.
     (define/public (get-fileinfo path)
       (define now-mtime (file-or-directory-modify-seconds path))
-      (define rec-info (and trust-mtime (get-catalogs-fileinfo path)))
+      (define rec-info (and trust-mtime? (get-catalogs-fileinfo path)))
       (or (and rec-info (>= (fileinfo-mtime rec-info) now-mtime) rec-info)
           (fileinfo now-mtime (file-b2sum path))))
 
@@ -634,11 +772,16 @@ EOF
     get-b2-count    ;; B2 -> (U Nat #f), #f means not available/applicable
     ))
 
+(define (make-db-catalog db [label #""])
+  (if db
+      (new db-catalog% (db db) (label label))
+      (new b2hash-catalog% (b2hash (hash)))))
+
 (define db-catalog%
   (class object%
     (init-field db
                 label
-                use-complete-path?)
+                [use-complete-path? (equal? label #"")])
     (super-new)
 
     ;; get-fileinfo : Path -> (U FileInfo #f)
@@ -685,6 +828,9 @@ EOF
     commit          ;; -> Void
     ))
 
+(define (make-db-recorder db [label #""])
+  (new db-recorder% (db db) (label label)))
+
 (define db-recorder%
   (class object%
     (init-field db label)
@@ -716,16 +862,7 @@ EOF
 
     (define entries null) ;; (Listof (cons Path B2))
 
-    (define/public (initialize)
-      (define can-write/create-file?
-        ;; This is not perfect: it will be fooled by special files or changes.
-        ;; But it's good enough to catch errors in the common case.
-        (cond [(file-exists? out-file)
-               (path-permits? out-file '(read write))]
-              [(directory-exists? out-file) #f]
-              [else (path-permits? (path-only out-file) '(read write execute))]))
-      (unless can-write/create-file?
-        (error 'b2cat "output file is not writable: ~a" out-file)))
+    (define/public (initialize) (void))
 
     (define/public (update-fileinfo cpath info)
       (match cpath
@@ -763,8 +900,8 @@ EOF
     (modified           " !" () #f)
     (new                " +" () #f)))
 
-;; get-report-status : (U FileInfo #f) FileInfo (-> Symbol) -> Symbol
-(define (get-report-status rec-info now-info found-case #:path [path #f])
+;; get-fileinfo-change : (U FileInfo #f) FileInfo (-> Symbol) -> Symbol
+(define (get-fileinfo-change rec-info now-info found-case #:path [path #f])
   (match now-info
     [(fileinfo now-mtime now-b2)
      (match rec-info
