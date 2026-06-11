@@ -87,6 +87,9 @@ EOF
 
    ;; Controls which differences between filesystem and catalog are reported.
    'traverse-report report:detail
+   'catalog-report report:detail
+   'record-report report:path
+   'check-report report:detail
 
    ;; Follow soft links? If false, then soft links are excluded from traversal.
    ;; Note: no cycle detection or follow limit, so if true, may loop forever.
@@ -192,6 +195,8 @@ EOF
 (define (run-record args config)
   (define in-file #f)
   (define out-file #f)
+  (set! config (hash-set config 'traverse-report
+                         (hash-ref config 'record-report)))
   (command-line
    #:argv args
    #:once-each
@@ -201,6 +206,16 @@ EOF
    [("-o" "--output")
     output-file "Write b2sum entries to given file"
     (set! out-file output-file)]
+   #:once-any
+   [("--report-both")
+    "Report both path and content changes"
+    (set! config (hash-set config 'traverse-report report:detail))]
+   [("--report-path")
+    "Report path changes only (default)"
+    (set! config (hash-set config 'traverse-report report:path))]
+   [("--report-content")
+    "Report content changes only"
+    (set! config (hash-set config 'traverse-report report:content))]
    #:args (directory)
    (define dirp (simplify/complete-path directory))
    (define in-path (and in-file (simplify/complete-path in-file)))
@@ -225,6 +240,9 @@ EOF
    #:program (make-program-name "check")
    #:argv args
    #:once-any
+   [("--report-both")
+    "Report both path and content changes (default)"
+    (set! config (hash-set config 'traverse-report report:detail))]
    [("--report-path")
     "Report path changes only"
     (set! config (hash-set config 'traverse-report report:path))]
@@ -555,6 +573,8 @@ EOF
           (and (pair? fs) (build-path dirpath (car fs))))))
   (define in-path (or in-path0 (default-b2sum-path)))
   (define out-path (or out-path0 (default-b2sum-path)))
+  (log-b2cat-debug "record: in = ~e" in-path)
+  (log-b2cat-debug "record: out = ~e" out-path)
   (unless out-path
     (error 'b2cat-record "cannot determine output file"))
   (define in-b2hash
@@ -709,7 +729,7 @@ EOF
     ;; traverse-directory* : Path (Listof PathElem) -> Void
     (define/public (traverse-directory* dir entries)
       (for ([entry (in-list entries)] #:unless (exclude? dir entry))
-        (traverse-path (build-path dir entry))))
+        (traverse-path (simplify-path (build-path dir entry) #f))))
 
     ;; traverse-file : Path -> Void
     (define/public (traverse-file path)
@@ -975,7 +995,7 @@ EOF
         (lambda (out)
           (for ([entry (in-list (reverse entries))])
             (match-define (cons path b2) entry)
-            (fprintf out "~a  ~a\n" b2 path)))))
+            (fprintf out "~a  ~a\n" b2 (simplify-path path #f))))))
     ))
 
 ;; ----------------------------------------
