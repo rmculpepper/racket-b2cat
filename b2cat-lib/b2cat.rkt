@@ -2,6 +2,7 @@
 
 #lang racket/base
 (require racket/match
+         racket/list
          racket/class
          racket/system
          racket/cmdline
@@ -19,7 +20,7 @@
 ;; Commands
 
 (define usage-text #<<EOF
-b2cat <subcommand> [<args>]
+usage: b2cat <subcommand> [<option-or-argument>] ...
 
   Tool for managing a catalog of files, where a file's content is
   identified by its BLAKE2B-512 hash. See also b2sum.
@@ -31,16 +32,42 @@ Subcommands:
   record        create b2sum file for directory contents
   check         compare files against catalog
 
+Reporting:
+
+  Commands that traverse the filesystem print out the change-status
+  for each file using a common convention. The file path is preceded
+  by a 2-character indicator. The first character indicates whether
+  the path's content has changed since recorded by the catalog:
+
+    "= "  means  path had same content
+    "! "  means  path had different content
+    "+ "  means  path was not in catalog (new)
+    "- "  means  path in catalog but not in filesystem (deleted)
+
+  The second character indicates whether the file's current content was
+  found in the catalog at all:
+
+    " ="  means  current content found
+    " +"  means  current content not found
+
+  If both content and path information are available:
+
+    "=="  means  path had same content
+    "!="  means  path had different content, current content found
+    "!+"  means  path had different content, current content not found
+    "+="  means  path was not in catalog, current content found
+    "++"  means  path was not in catalog, current content not found
+
 Files:
 
-  $RKT_PREF_DIR/b2cat.db
+  <racket-prefs-dir>/b2cat.db
       SQLite database storing paths and b2sum hashes.
 
   dir.b2sum, .b2sum
       Stores mapping of paths to b2sum hashes for current directory.
       Read by catalog and record commands; created and updated by record.
 
-  <prefix>.b2sum
+  <other>.b2sum
       Stores b2sum hashes for content that may not be currently located
       on the filesystem. Uses include removable media (such as external
       hard drives or optical discs), cloud backups, etc.
@@ -66,7 +93,7 @@ EOF
   (format "b2cat ~a" subcommand))
 
 (define (run-help args)
-  (printf "~a" usage-text))
+  (printf "~a\n" usage-text))
 
 (define (run-catalog args)
   (define the-label #"")
@@ -140,13 +167,16 @@ EOF
     (set! dry-run? #t)]
    #:args file-or-directory
    (define paths (map string->path file-or-directory))
-   (uncatalog-paths the-label paths #:dry-run? dry-run?)))
+   (define deleted
+     (uncatalog-paths the-label paths (get-base-config)
+                      #:return? dry-run? #:dry-run? dry-run?))
+   (when dry-run? (pretty-print deleted))))
 
 (define (run-dump-catalog args)
   (command-line
    #:argv args
    #:args ()
-   (dump-catalog)))
+   (dump-catalog (get-base-config))))
 
 (define subcommands-table
   (hash "catalog" run-catalog
@@ -414,24 +444,22 @@ EOF
     "INSERT OR REPLACE INTO b2cat (key, value) VALUES (?, ?)"
     key value))
 
-;; db-uncatalog : DB Bytes Path -> Void
+;; db-uncatalog : DB Bytes Path -> (Listof CatPath)
 ;; Note: deletion of path does not delete from parent dir's entries.
-(define (db-uncatalog db label rootp #:dry-run? [dry-run? #f])
+(define (db-uncatalog db label rootp
+                      #:return? [return? #f]
+                      #:dry-run? [dry-run? #f])
   (define root (path->bytes rootp))
   (define root/ (bytes-ensure/ root))
   (define root0 (bytes-append root #"\0"))
-  (when dry-run?
-    (pretty-print
-     (query-rows db
-       (string-append
-        "SELECT label, path FROM dirs WHERE label = ? AND path = ?"
-        label root/)))
-    (pretty-print
-     (query-rows db
-       (string-append
-        "SELECT label, path FROM files WHERE label = ? AND ("
-        "path = ? OR substr(path, 1, ?) = ? OR substr(path, 1, ?) = ?)")
-       label root (bytes-length root/) root/ (bytes-length root0) root0)))
+  (define deleted
+    (cond [return?
+           (query-list db
+             (string-append
+              "SELECT path FROM files WHERE label = ? AND ("
+              "path = ? OR substr(path, 1, ?) = ? OR substr(path, 1, ?) = ?)")
+             label root (bytes-length root/) root/ (bytes-length root0) root0)]
+          [else null]))
   (unless dry-run?
     (query-exec db
       "DELETE FROM dirs WHERE label = ? AND path = ?"
@@ -444,7 +472,8 @@ EOF
       label (bytes-length root/) root/)
     (query-exec db
       "DELETE FROM files WHERE label = ? AND substr(path, 1, ?) = ?"
-      label (bytes-length root0) root0)))
+      label (bytes-length root0) root0))
+  deleted)
 
 ;; bytes-ensure/ : Bytes -> Bytes
 ;; Ensure bytestring ends with /; add if not already present.
@@ -633,8 +662,24 @@ EOF
 
     ;; traverse-directory : Path -> Void
     (define/public (traverse-directory dir)
-      (define entries (directory-list dir #:build? #f))
-      (define b2sum-file (get-dir-b2sum-file entries))
+      (define entries0 (directory-list dir #:build? #f))
+      (define entries
+        (for/list ([entry (in-list entries0)]
+                   #:unless (exclude? dir entry))
+          entry))
+      (define rec-entries (get-main-catalog-dir-list dir))
+      (unless (equal? entries rec-entries)
+        (when rec-entries
+          (for ([rec-entry (in-list rec-entries)])
+            (unless (member rec-entry entries)
+              (define recp (simplify-path (build-path dir rec-entry) #f))
+              (let ([deleted (clear recp)])
+                (unless (member recp deleted)
+                  (report-status recp 'deleted))
+                (for ([delp (in-list deleted)] #:when (path? delp))
+                  (report-status delp 'deleted))))))
+        (update-dir-list dir entries))
+      (define b2sum-file (get-dir-b2sum-file entries0))
       (define new-cache
         (cond [b2sum-file
                (define b2sum-path (build-path dir b2sum-file))
@@ -679,7 +724,7 @@ EOF
                    (let ([rec-info (get-main-catalog-fileinfo b2filepath)])
                      (and rec-info (>= (fileinfo-mtime rec-info) now-mtime))))
         (define entries (read-b2sum-file b2filepath #f))
-        (clear-b2file b2filepath)
+        (clear b2filepath)
         (for ([entry (in-list entries)])
           (match-define (list lineno subpath b2) entry)
           (log-b2cat-debug "b2sum entry: ~e > ~e" b2filepath subpath)
@@ -698,7 +743,7 @@ EOF
     ;; report-status : Path Symbol -> Void
     (define/public (report-status path mode)
       (match (assoc mode report-mode-table)
-        [(list _ indicator submodes _)
+        [(list _ indicator submodes)
          (cond [(memq mode traverse-report)
                 (printf "~a ~a\n" indicator path)]
                [else
@@ -738,10 +783,15 @@ EOF
       (for ([recorder (in-list recorders)])
         (send recorder set-fileinfo cpath info)))
 
-    ;; clear-b2file : Path -> Void
-    (define/public (clear-b2file b2filepath)
+    ;; update-dir-list : Path (Listof PathElem) -> Void
+    (define/public (update-dir-list dirpath entries)
       (for ([recorder (in-list recorders)])
-        (send recorder clear-b2file b2filepath)))
+        (send recorder update-dir-list dirpath entries)))
+
+    ;; clear : Path -> Void
+    (define/public (clear b2filepath)
+      (append* (for/list ([recorder (in-list recorders)])
+                 (send recorder clear b2filepath))))
 
     ;; get-fileinfo : Path -> FileInfo
     ;; Use db and cache (as configured), and fs.
@@ -761,6 +811,10 @@ EOF
     ;; get-main-catalog-fileinfo : Path -> (U FileInfo #f)
     (define/public (get-main-catalog-fileinfo path)
       (send main-catalog get-fileinfo path))
+
+    ;; get-main-catalog-dir-list : Path -> (Listof PathElem)
+    (define/public (get-main-catalog-dir-list path)
+      (send main-catalog get-dir-list path))
     ))
 
 ;; ----------------------------------------
@@ -769,6 +823,7 @@ EOF
 (define catalog<%>
   (interface ()
     get-fileinfo    ;; Path -> (U FileInfo #f)
+    get-dir-list    ;; Path -> (U (Listof PathElem) #f)
     get-b2-count    ;; B2 -> (U Nat #f), #f means not available/applicable
     ))
 
@@ -786,20 +841,34 @@ EOF
 
     ;; get-fileinfo : Path -> (U FileInfo #f)
     (define/public (get-fileinfo path)
-      (define abspath (if use-complete-path? (path->complete-path path) path))
+      (define fpath (if use-complete-path? (path->complete-path path) path))
       (match (query-maybe-row db
-               "SELECT mtime, b2 FROM b2sums WHERE label = ? AND path = ?"
-               label (path->bytes abspath))
+               "SELECT mtime, b2 FROM files WHERE label = ? AND path = ?"
+               label (path->bytes fpath))
         [(vector mtime b2bs) (fileinfo mtime (bytes->b2 b2bs))]
+        [#f #f]))
+
+    ;; get-dir-list : Path -> (U (Listof PathElem) #f)
+    (define/public (get-dir-list path)
+      (define dpath (fix-path path))
+      (match (query-maybe-row db
+               "SELECT entries FROM dirs WHERE label = ? AND path = ?"
+               label (path->bytes dpath))
+        [(vector entries)
+         (map bytes->path (regexp-split #rx#"\0" entries))]
         [#f #f]))
 
     ;; get-b2-count : B2 -> Nat
     (define/public (get-b2-count b2)
-      (query-rows db "SELECT COUNT(*) FROM b2sums WHERE b2 = ?" (b2->bytes b2)))
+      (query-rows db "SELECT COUNT(*) FROM files WHERE b2 = ?" (b2->bytes b2)))
 
     ;; lookup-b2 : B2 -> (Listof (vector Bytes Bytes))
     (define/public (lookup-b2 b2)
-      (query-rows db "SELECT label, path FROM b2sums WHERE b2 = ?" (b2->bytes b2)))
+      (query-rows db "SELECT label, path FROM files WHERE b2 = ?" (b2->bytes b2)))
+
+    ;; fix-path : Path -> Path
+    (define/private (fix-path path)
+      (if use-complete-path? (simplify/complete-path path) (simplify-path path #f)))
     ))
 
 ;; used for initial contents of dir.b2sum
@@ -812,8 +881,12 @@ EOF
     (define/public (get-fileinfo path)
       (hash-ref b2hash path #f))
 
+    ;; get-dir-entries : Path -> (U (Listof PathElem) #f)
+    ;; Information not available.
+    (define/public (get-dir-entries path) #f)
+
     ;; get-b2-count : B2 -> #f
-    ;; Information not available/applicable.
+    ;; Information not available.
     (define/public (get-b2-count b2) #f)
     ))
 
@@ -824,7 +897,8 @@ EOF
   (interface ()
     initialize      ;; -> Void
     update-fileinfo ;; CatPath FileInfo -> Void
-    clear-b2file    ;; Path -> Void
+    update-dir-list ;; Path (Listof PathElem) -> Void
+    clear           ;; Path -> (Listof CatPath)
     commit          ;; -> Void
     ))
 
@@ -842,13 +916,24 @@ EOF
     (define/public (update-fileinfo cpath info)
       (match-define (fileinfo mtime b2) info)
       (query-exec db
-        "INSERT OR REPLACE INTO b2sums (label, path, mtime, b2) VALUES (?,?,?,?)"
+        "INSERT OR REPLACE INTO files (label, path, mtime, b2) VALUES (?,?,?,?)"
         label (catpath->bytes cpath) mtime (b2->bytes b2)))
 
+    (define/public (update-dir-list dirpath entries)
+      (define entries-bs
+        (apply bytes-append (add-between (map path->bytes entries) #"\0")))
+      (query-exec db
+        "INSERT OR REPLACE INTO dirs (label, path, entries) VALUES (?,?,?)"
+        label (path->bytes dirpath) entries))
+
+    (define/public (clear path)
+      (db-uncatalog db label path #:return? #t))
+
+    #;
     (define/public (clear-b2file path)
       (define path0 (bytes-append (path->bytes path) #"\0"))
       (query-exec db
-        "DELETE FROM b2sums WHERE label = ? AND substr(path,1,?) = ?"
+        "DELETE FROM files WHERE label = ? AND substr(path,1,?) = ?"
         label (bytes-length path0) path0))
 
     (define/public (commit)
@@ -870,8 +955,9 @@ EOF
          (set! entries (cons (cons path (fileinfo-b2 info)) entries))]
         [(b2line b2file subpath) (void)]))
 
-    (define/public (clear-b2file path)
-      (void))
+    (define/public (update-dir-list path entries) (void))
+
+    (define/public (clear path) null)
 
     (define/public (commit)
       (call-with-output-file* out-file
@@ -887,18 +973,19 @@ EOF
 
 (define report-mode-table
   '(;; Detail
-    (unmodified/found   "==" (unmodified found)   #t)
-    (modified/found     "=!" (modified found)     #t)
-    (modified/not-found "+!" (modified not-found) #f)
-    (new/found          "=+" (new found)          #t)
-    (new/not-found      "++" (new not-found)      #f)
-    ;; Content
-    (found              "= " () #t)
-    (not-found          "+ " () #f)
+    (unmodified/found   "==" (unmodified found))
+    (modified/found     "!=" (modified found))
+    (modified/not-found "!+" (modified not-found))
+    (new/found          "+=" (new found))
+    (new/not-found      "++" (new not-found))
     ;; Path
-    (unmodified         " =" () #f)
-    (modified           " !" () #f)
-    (new                " +" () #f)))
+    (unmodified         "= " ())
+    (modified           "! " ())
+    (new                "+ " ())
+    (deleted            "- " ())
+    ;; Content
+    (found              " =" ())
+    (not-found          " +" ())))
 
 ;; get-fileinfo-change : (U FileInfo #f) FileInfo (-> Symbol) -> Symbol
 (define (get-fileinfo-change rec-info now-info found-case #:path [path #f])
