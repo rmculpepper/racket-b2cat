@@ -653,9 +653,12 @@ EOF
            (call-with-transaction db
              (lambda ()
                (append*
-                (for/list ([path (in-list paths)])
+                (for/list ([path (in-list (or paths (list #f)))])
                   (define rootp
-                    (if (equal? label #"") (simplify/complete-path path) path))
+                    (and path
+                         (if (equal? label #"")
+                             (simplify/complete-path path)
+                             path)))
                   (db-uncatalog db label rootp
                                 #:dry-run? dry-run?
                                 #:return? dry-run?))))))
