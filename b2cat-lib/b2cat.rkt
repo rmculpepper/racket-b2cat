@@ -87,7 +87,7 @@ EOF
 
    ;; Controls which differences between filesystem and catalog are reported.
    'traverse-report report:detail   ;; currently always overwritten by subcommand
-   'catalog-report report:path
+   'catalog-report report:detail
    'record-report report:path
    'scan-report report:content
 
@@ -259,25 +259,64 @@ EOF
     label "Set label for catalog entries"
     (set! the-label (string->bytes/utf-8 label))]
    [("--all")
-    "Delete all entries under label"
+    "Remove all entries under label"
     (set! all? #t)]
    [("--dry-run")
-    "Do not delete entries"
+    "Do not remove, but show entries that would be removed"
     (set! dry-run? #t)]
    #:args file-or-directory
    (define paths (map string->path file-or-directory))
    (when (and all? (pair? paths))
      (uerror "b2cat uncatalog: no arguments allowed after `--all` option"))
-   (define would-delete
-     (let ([paths/all (if all? #f paths)])
-       (uncatalog-paths the-label paths/all config #:dry-run? dry-run?)))
-   (when dry-run? (pretty-print would-delete))))
+   (define db (config-open-db config #:allow-none? #t))
+   (define recorder (and db (make-db-recorder db the-label)))
+   (cond [(not db)
+          (eprintf "; Database not initialized\n")]
+         [all?
+          (when dry-run?
+            (pretty-write
+             (send recorder clear-would-delete #f)))
+          (send recorder clear-immediate #f)]
+         [else
+          (define rootps
+            (for/list ([path (in-list paths)])
+              (if (equal? the-label #"") (simplify/complete-path path) path)))
+          (when dry-run?
+            (pretty-write
+             (append*
+              (for/list ([rootp (in-list paths)])
+                (send recorder clear-would-delete rootp)))))
+          (for ([rootp (in-list rootps)])
+            (send recorder clear-immediate rootp))])
+   (when db (disconnect db))))
 
 (define (run-dump-catalog args config)
+  (define (adjust-dirs-row v)
+    (match v
+      [(vector label path entries)
+       (list label path (regexp-split #rx#"\0" entries))]))
+  (define (adjust-files-row v)
+    (match v
+      [(vector label path mtime b2bs)
+       (list label path mtime (bytes->b2 b2bs))]))
   (command-line
    #:argv args
    #:args ()
-   (dump-catalog config)))
+   (define db (config-open-db config #:read-only? #t #:allow-none? #t))
+   (cond [db
+          (printf "; Directories:\n")
+          (pretty-write
+           (map adjust-dirs-row
+                (query-rows db
+                  "SELECT * FROM dirs ORDER BY label, path")))
+          (printf "\n;Files:\n")
+          (pretty-write
+           (map adjust-files-row
+                (query-rows db
+                  "SELECT * FROM files ORDER BY label, path")))
+          (disconnect db)]
+         [else
+          (printf "; Database not initialized\n")])))
 
 (define subcommands-table
   (hash "catalog" run-catalog
@@ -488,47 +527,6 @@ EOF
     "INSERT OR REPLACE INTO b2cat (key, value) VALUES (?, ?)"
     key value))
 
-;; db-uncatalog : DB Bytes (U Path #f) -> (Listof CatPath)
-;; Note: deletion of path does not delete from parent dir's entries.
-(define (db-uncatalog db label rootp
-                      #:return? [return? #f]
-                      #:dry-run? [dry-run? #f])
-  (cond [rootp
-         (define root (path->bytes rootp))
-         (define root/ (bytes-ensure/ root))
-         (define root0 (bytes-append root #"\0"))
-         (define deleted
-           (cond [return?
-                  (query-list db
-                    (string-append
-                     "SELECT path FROM files WHERE label = ? AND ("
-                     "path = ? OR substr(path, 1, ?) = ? OR substr(path, 1, ?) = ?)")
-                    label root (bytes-length root/) root/ (bytes-length root0) root0)]
-                 [else null]))
-         (unless dry-run?
-           (query-exec db
-             "DELETE FROM dirs WHERE label = ? AND substr(path,1,?) = ?"
-             label (bytes-length root/) root/)
-           (query-exec db
-             "DELETE FROM files WHERE label = ? AND path = ?"
-             label root)
-           (query-exec db
-             "DELETE FROM files WHERE label = ? AND substr(path, 1, ?) = ?"
-             label (bytes-length root/) root/)
-           (query-exec db
-             "DELETE FROM files WHERE label = ? AND substr(path, 1, ?) = ?"
-             label (bytes-length root0) root0))
-         deleted]
-        [else
-         (define deleted
-           (if return?
-               (query-list db "SELECT path FROM files WHERE label = ?" label)
-               null))
-         (unless dry-run?
-           (query-exec db "DELETE FROM dirs WHERE label = ?" label)
-           (query-exec db "DELETE FROM files WHERE label = ?" label))
-         deleted]))
-
 ;; bytes-ensure/ : Bytes -> Bytes
 ;; Ensure bytestring ends with /; add if not already present.
 (define (bytes-ensure/ bs)
@@ -614,49 +612,6 @@ EOF
   (parameterize ((current-directory dirpath))
     (send traverser traverse (build-path 'same)))
   (when db (disconnect db)))
-
-;; ----------------------------------------
-
-;; uncatalog-paths : Bytes (U (Listof Path) #f) Config -> (Listof Path)
-(define (uncatalog-paths label paths config #:dry-run? [dry-run? #f])
-  (define db (config-open-db config #:allow-none? #t))
-  (cond [db
-         (define deleted
-           (call-with-transaction db
-             (lambda ()
-               (append*
-                (for/list ([path (in-list (or paths (list #f)))])
-                  (define rootp
-                    (and path
-                         (if (equal? label #"")
-                             (simplify/complete-path path)
-                             path)))
-                  (db-uncatalog db label rootp
-                                #:dry-run? dry-run?
-                                #:return? dry-run?))))))
-         (disconnect db)
-         deleted]
-        [else
-         (log-b2cat-debug "uncatalog: no database")
-         null]))
-
-;; ----------------------------------------
-
-;; dump-catalog : Config -> Void
-(define (dump-catalog config)
-  (define db (config-open-db config #:read-only? #t #:allow-none? #t))
-  (cond [db
-         (printf "; Directories:\n")
-         (pretty-write
-          (query-rows db
-            "SELECT * FROM dirs ORDER BY label, path"))
-         (printf "\n;Files:\n")
-         (pretty-write
-          (query-rows db
-            "SELECT * FROM files ORDER BY label, path"))
-         (disconnect db)]
-        [else
-         (printf "; Database not initialized\n")]))
 
 
 ;; ============================================================
@@ -976,13 +931,33 @@ EOF
     (init-field db label)
     (super-new)
 
+    ;; Avoids updates to files until commit, so that reads from same db get old
+    ;; catalog state.
+
     (define/public (initialize)
-      (start-transaction db))
+      (start-transaction db)
+      (query-exec db
+        (string-append
+         "CREATE TEMPORARY TABLE files_updates ("
+         " label BLOB, path BLOB, mtime INTEGER, b2 BLOB)"))
+      (query-exec db
+        "CREATE TEMPORARY TABLE uncatalogs (path BLOB)"))
+
+    (define/public (commit)
+      (for ([pathb (in-list (query-list db "SELECT path FROM uncatalogs"))])
+        (clear-immediate (bytes->path pathb)))
+      (query-exec db
+        (string-append
+         "INSERT OR REPLACE INTO files (label, path, mtime, b2) "
+         "SELECT label, path, mtime, b2 FROM files_updates"))
+      (query-exec db "DROP TABLE files_updates")
+      (query-exec db "DROP TABLE uncatalogs")
+      (commit-transaction db))
 
     (define/public (update-fileinfo cpath info)
       (match-define (fileinfo mtime b2) info)
       (query-exec db
-        "INSERT OR REPLACE INTO files (label, path, mtime, b2) VALUES (?,?,?,?)"
+        "INSERT INTO files_updates (label, path, mtime, b2) VALUES (?,?,?,?)"
         label (catpath->bytes cpath) mtime (b2->bytes b2)))
 
     (define/public (update-dir-list dirpath entries)
@@ -992,11 +967,47 @@ EOF
         "INSERT OR REPLACE INTO dirs (label, path, entries) VALUES (?,?,?)"
         label (bytes-ensure/ (path->bytes dirpath)) entries-bs))
 
-    (define/public (clear path)
-      (db-uncatalog db label path #:return? #t))
+    ;; clear : Path -> (Listof Bytes)
+    (define/public (clear rootp)
+      (query-exec db
+        "INSERT INTO uncatalogs (path) VALUES (?)"
+        (path->bytes rootp))
+      (clear-would-delete rootp))
 
-    (define/public (commit)
-      (commit-transaction db))
+    ;; clear-would-delete : (U Path #f) -> (Listof Bytes)
+    (define/public (clear-would-delete rootp)
+      (cond [rootp
+             (define root (path->bytes rootp))
+             (define root/ (bytes-ensure/ root))
+             (define root0 (bytes-append root #"\0"))
+             (query-list db
+               (string-append
+                "SELECT path FROM files WHERE label = ? AND ("
+                "path = ? OR substr(path, 1, ?) = ? OR substr(path, 1, ?) = ?)")
+               label root (bytes-length root/) root/ (bytes-length root0) root0)]
+            [else (query-list db "SELECT path FROM files WHERE label = ?" label)]))
+
+    ;; clear-immediate : (U Path #f) -> Void
+    (define/public (clear-immediate rootp)
+      (cond [rootp
+             (define root (path->bytes rootp))
+             (define root/ (bytes-ensure/ root))
+             (define root0 (bytes-append root #"\0"))
+             (query-exec db
+               "DELETE FROM dirs WHERE label = ? AND substr(path,1,?) = ?"
+               label (bytes-length root/) root/)
+             (query-exec db
+               "DELETE FROM files WHERE label = ? AND path = ?"
+               label root)
+             (query-exec db
+               "DELETE FROM files WHERE label = ? AND substr(path, 1, ?) = ?"
+               label (bytes-length root/) root/)
+             (query-exec db
+               "DELETE FROM files WHERE label = ? AND substr(path, 1, ?) = ?"
+               label (bytes-length root0) root0)]
+            [else
+             (query-exec db "DELETE FROM dirs WHERE label = ?" label)
+             (query-exec db "DELETE FROM files WHERE label = ?" label)]))
     ))
 
 (define file-recorder%
