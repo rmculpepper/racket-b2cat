@@ -26,7 +26,7 @@ Subcommands:
 
   catalog       update catalog db from filesystem & b2sum files
   record        create b2sum file for directory contents
-  check         compare files against catalog
+  scan          look for matching contents in catalog
   uncatalog     remove entries from catalog (w/o looking at filesystem)
 
 Reporting:
@@ -89,7 +89,7 @@ EOF
    'traverse-report report:detail   ;; currently always overwritten by subcommand
    'catalog-report report:path
    'record-report report:path
-   'check-report report:detail
+   'scan-report report:content
 
    ;; Follow soft links? If false, then soft links are excluded from traversal.
    ;; Note: no cycle detection or follow limit, so if true, may loop forever.
@@ -235,27 +235,17 @@ EOF
        (uerror "b2cat record: output file is not writable: ~a" out-file)))
    (record-dir dirp in-path out-path config)))
 
-(define (run-check args config)
+(define (run-scan args config)
   (set! config (hash-set config 'traverse-report
-                         (hash-ref config 'check-report)))
+                         (hash-ref config 'scan-report)))
   (command-line
-   #:program (make-program-name "check")
+   #:program (make-program-name "scan")
    #:argv args
-   #:once-any
-   [("--report-both")
-    "Report both path and content status (default)"
-    (set! config (hash-set config 'traverse-report report:detail))]
-   [("-c" "--report-content")
-    "Report content status only"
-    (set! config (hash-set config 'traverse-report report:content))]
-   [("-p" "--report-path")
-    "Report path status only"
-    (set! config (hash-set config 'traverse-report report:path))]
    #:args file-or-directory
    (define paths (map string->path file-or-directory))
    (when (null? paths)
-     (eprintf "b2cat check: no paths given\n"))
-   (check-paths paths config)))
+     (eprintf "b2cat scan: no paths given\n"))
+   (scan-paths paths config)))
 
 (define (run-uncatalog args config)
   (define the-label #"")
@@ -292,7 +282,7 @@ EOF
 (define subcommands-table
   (hash "catalog" run-catalog
         "record" run-record
-        "check" run-check
+        "scan" run-scan
         "uncatalog" run-uncatalog
         "dump-catalog" run-dump-catalog
         "help" run-help))
@@ -574,13 +564,12 @@ EOF
   (disconnect db))
 
 ;; ----------------------------------------
-;; Check -- read filesystem & db, compare
+;; Scan -- read filesystem & db, compare
 
 ;; Paths are relative to current directory.
 
-(define (check-paths paths config)
+(define (scan-paths paths config)
   (define db (config-open-db config #:read-only? #t #:allow-none? #t))
-  (log-b2cat-debug "db = ~e" db)
   (define traverser
     (new traverser%
          (config config)
