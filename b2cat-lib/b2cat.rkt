@@ -25,9 +25,9 @@ usage: b2cat <subcommand> [<option-or-argument>] ...
 Subcommands:
 
   catalog       update catalog db from filesystem & b2sum files
-  uncatalog     remove entries from catalog (w/o looking at filesystem)
   record        create b2sum file for directory contents
   check         compare files against catalog
+  uncatalog     remove entries from catalog (w/o looking at filesystem)
 
 Reporting:
 
@@ -87,7 +87,7 @@ EOF
 
    ;; Controls which differences between filesystem and catalog are reported.
    'traverse-report report:detail   ;; currently always overwritten by subcommand
-   'catalog-report report:detail
+   'catalog-report report:path
    'record-report report:path
    'check-report report:detail
 
@@ -140,6 +140,8 @@ EOF
         [else (let ([base (hash-ref config 'db-path-base)])
                 (build-path (find-system-path base) file))]))
 
+;; Note: report:{detail,content} misleading if DB mutated during traversal:
+;; can report "found" without discovering that other copies are deleted.
 (define report:detail '(unmodified/found
                         modified/found modified/not-found modified/unknown
                         new/found new/not-found new/unknown
@@ -165,7 +167,7 @@ EOF
    (define run-subcommand
      (hash-ref subcommands-table subcommand #f))
    (unless run-subcommand
-     (raise-user-error (format "unrecognized subcommand: ~s" subcommand)))
+     (uerror "unrecognized subcommand: ~s" subcommand))
    (run-subcommand option-or-argument (get-base-config))))
 
 (define (make-program-name subcommand)
@@ -185,23 +187,17 @@ EOF
    [("-l" "--label")
     label "Set label for catalog entries"
     (set! the-label (string->bytes/utf-8 label))]
-   #:once-any
-   [("--report-both")
-    "Report both path and content changes (default)"
-    (set! config (hash-set config 'traverse-report report:detail))]
-   [("--report-path")
-    "Report path changes only"
-    (set! config (hash-set config 'traverse-report report:path))]
-   [("--report-content")
-    "Report content changes only"
-    (set! config (hash-set config 'traverse-report report:content))]
    #:args file-or-directory
    (define paths (map string->path file-or-directory))
    (when (null? paths)
-     (eprintf "b2cat: no paths given\n"))
-   (when (> (length paths) 1)
-     (unless (equal? the-label #"")
-       (error 'b2cat "multiple paths given with label")))
+     (eprintf "b2cat catalog: no paths given\n"))
+   (unless (equal? the-label #"")
+     (when (> (length paths) 1)
+       (uerror "b2cat catalog: multiple paths given with label"))
+     ;; Duplicate check to report error early
+     (for ([path (in-list paths)])
+       (unless (directory-exists? path)
+         (uerror "b2cat catalog: not a directory: ~e" path))))
    (catalog-paths the-label paths config)))
 
 (define (run-record args config)
@@ -218,25 +214,15 @@ EOF
    [("-o" "--output")
     output-file "Write b2sum entries to given file"
     (set! out-file output-file)]
-   #:once-any
-   [("--report-both")
-    "Report both path and content changes"
-    (set! config (hash-set config 'traverse-report report:detail))]
-   [("--report-path")
-    "Report path changes only (default)"
-    (set! config (hash-set config 'traverse-report report:path))]
-   [("--report-content")
-    "Report content changes only"
-    (set! config (hash-set config 'traverse-report report:content))]
    #:args (directory)
    (define dirp (simplify/complete-path directory))
    (unless (directory-exists? dirp)
-     (error 'b2cat-record "not a directory: ~e" dirp))
+     (uerror "b2cat record: not a directory: ~e" dirp))
    (define in-path (and in-file (simplify/complete-path in-file)))
    (define out-path (and out-file (simplify/complete-path out-file)))
    (when in-path
      (unless (file-exists? in-path)
-       (error 'b2cat-record "input file does not exist: ~e" in-file)))
+       (uerror "b2cat record: input file does not exist: ~e" in-file)))
    (when out-path
      (define can-write/create-file?
        ;; This is not perfect: it will be fooled by special files or changes.
@@ -246,7 +232,7 @@ EOF
              [(directory-exists? out-path) #f]
              [else (path-permits? (path-only out-path) '(read write execute))]))
      (unless can-write/create-file?
-       (error 'b2cat-record "output file is not writable: ~a" out-file)))
+       (uerror "b2cat record: output file is not writable: ~a" out-file)))
    (record-dir dirp in-path out-path config)))
 
 (define (run-check args config)
@@ -257,16 +243,18 @@ EOF
    #:argv args
    #:once-any
    [("--report-both")
-    "Report both path and content changes (default)"
+    "Report both path and content status (default)"
     (set! config (hash-set config 'traverse-report report:detail))]
-   [("--report-path")
-    "Report path changes only"
-    (set! config (hash-set config 'traverse-report report:path))]
-   [("--report-content")
-    "Report content changes only"
+   [("-c" "--report-content")
+    "Report content status only"
     (set! config (hash-set config 'traverse-report report:content))]
+   [("-p" "--report-path")
+    "Report path status only"
+    (set! config (hash-set config 'traverse-report report:path))]
    #:args file-or-directory
    (define paths (map string->path file-or-directory))
+   (when (null? paths)
+     (eprintf "b2cat check: no paths given\n"))
    (check-paths paths config)))
 
 (define (run-uncatalog args config)
@@ -289,7 +277,7 @@ EOF
    #:args file-or-directory
    (define paths (map string->path file-or-directory))
    (when (and all? (pair? paths))
-     (error 'b2cat-uncatalog "no arguments allowed after `--all` option"))
+     (uerror "b2cat uncatalog: no arguments allowed after `--all` option"))
    (define would-delete
      (let ([paths/all (if all? #f paths)])
        (uncatalog-paths the-label paths/all config #:dry-run? dry-run?)))
@@ -400,7 +388,7 @@ EOF
           [(<= (char->integer #\A) c (char->integer #\F))
            (- (+ c 10) (char->integer #\A))]
           [else (error 'hex->bytes "invalid: ~e in ~e" c hexbs)]))
-  (define len (quotient (bytes-length hexbs)))
+  (define len (quotient (bytes-length hexbs) 2))
   (define bs (make-bytes len))
   (for ([bsi (in-range 0 len)] [hexi (in-range 0 (* 2 len) 2)])
     (bytes-set! bs bsi
@@ -567,11 +555,6 @@ EOF
 
 (define (catalog-paths label paths config)
   (define db (config-open-db config))
-  (unless (equal? label #"")
-    ;; Duplicate check to report error early
-    (for ([path (in-list paths)])
-      (unless (directory-exists? path)
-        (error 'b2cat-catalog "not a directory: ~e" path))))
   (define traverser
     (new traverser%
          (config config)
@@ -1137,3 +1120,7 @@ EOF
            (define subpath (simplify-path subpath2 #f))
            (cons (list lineno subpath b2) acc)]
           [else (begin (handle-error lineno line) acc)])))
+
+;; uerror : String Any ... -> (escapes)
+(define (uerror fmt . args)
+  (raise-user-error (apply format fmt args)))
