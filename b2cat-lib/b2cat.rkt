@@ -856,8 +856,7 @@ EOF
 (define db-catalog%
   (class* object% (catalog<%>)
     (init-field db
-                label
-                [use-complete-path? (equal? label #"")])
+                label)
     (super-new)
 
     ;; get-fileinfo : Path -> (U FileInfo #f)
@@ -888,8 +887,8 @@ EOF
       (query-rows db "SELECT label, path FROM files WHERE b2 = ?" (b2->bytes b2)))
 
     ;; fix-path : Path -> Path
-    (define/private (fix-path path)
-      (if use-complete-path? (simplify/complete-path path) (simplify-path path #f)))
+    (define/public (fix-path path)
+      (if (equal? label #"") (simplify/complete-path path) (simplify-path path #f)))
     ))
 
 ;; used for initial contents of dir.b2sum
@@ -927,8 +926,9 @@ EOF
   (new db-recorder% (db db) (label label)))
 
 (define db-recorder%
-  (class* object% (recorder<%>)
-    (init-field db label)
+  (class* db-catalog% (recorder<%>)
+    (inherit-field db label)
+    (inherit fix-path)
     (super-new)
 
     ;; Avoids updates to files until commit, so that reads from same db get old
@@ -977,7 +977,7 @@ EOF
     ;; clear-would-delete : (U Path #f) -> (Listof Bytes)
     (define/public (clear-would-delete rootp)
       (cond [rootp
-             (define root (path->bytes rootp))
+             (define root (path->bytes (fix-path rootp)))
              (define root/ (bytes-ensure/ root))
              (define root0 (bytes-append root #"\0"))
              (query-list db
@@ -990,7 +990,7 @@ EOF
     ;; clear-immediate : (U Path #f) -> Void
     (define/public (clear-immediate rootp)
       (cond [rootp
-             (define root (path->bytes rootp))
+             (define root (path->bytes (fix-path rootp)))
              (define root/ (bytes-ensure/ root))
              (define root0 (bytes-append root #"\0"))
              (query-exec db
