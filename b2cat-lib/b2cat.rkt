@@ -190,7 +190,7 @@ EOF
    #:args file-or-directory
    (define paths (map string->path file-or-directory))
    (when (null? paths)
-     (eprintf "b2cat catalog: no paths given\n"))
+     (eprintf "; no paths given\n"))
    (unless (equal? the-label #"")
      (when (> (length paths) 1)
        (uerror "b2cat catalog: multiple paths given with label"))
@@ -244,7 +244,7 @@ EOF
    #:args file-or-directory
    (define paths (map string->path file-or-directory))
    (when (null? paths)
-     (eprintf "b2cat scan: no paths given\n"))
+     (eprintf "; no paths given\n"))
    (scan-paths paths config)))
 
 (define (run-uncatalog args config)
@@ -270,11 +270,11 @@ EOF
        (when (pair? paths)
          (uerror "b2cat uncatalog: no arguments allowed after `--all` option"))
        (when (null? paths)
-         (eprintf "b2cat uncatalog: no paths given\n")))
+         (eprintf "; no paths given\n")))
    (define db (config-open-db config #:allow-none? #t))
    (define recorder (and db (make-db-recorder db the-label)))
    (cond [(not db)
-          (eprintf "; Database not initialized\n")]
+          (eprintf "; database not initialized\n")]
          [all?
           (when dry-run?
             (pretty-write
@@ -306,7 +306,7 @@ EOF
    #:args ()
    (define db (config-open-db config #:read-only? #t #:allow-none? #t))
    (unless db
-     (printf "; Database not initialized\n"))
+     (eprintf "; database not initialized\n"))
    (when db
      (case mode
        [(full)
@@ -318,12 +318,12 @@ EOF
           (match v
             [(vector label path mtime b2bs)
              (list label path mtime (bytes->b2 b2bs))]))
-        (printf "; Directories:\n")
+        (printf "; directories:\n")
         (pretty-write
          (map adjust-dirs-row
               (query-rows db
                 "SELECT * FROM dirs ORDER BY label, path")))
-        (printf "\n;Files:\n")
+        (printf "\n;files:\n")
         (pretty-write
          (map adjust-files-row
               (query-rows db
