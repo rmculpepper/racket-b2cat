@@ -297,45 +297,53 @@ EOF
   (define (show v)
     (match-define (vector label path) v)
     (printf "~a\n" (if (equal? label #"") path (bytes-append #"@" label #" " path))))
-  (define mode 'full)
+  (define mode 'paths)
   (command-line
    #:argv args
    #:once-any
-   [("--dirs") "List directory names" (set! mode 'dirs)]
+   [("--paths") "List files and directories (default)" (set! mode 'paths)]
    [("--files") "List file names" (set! mode 'files)]
+   [("--dirs") "List directory names" (set! mode 'dirs)]
+   [("--full") "List all information" (set! mode 'full)]
    #:args ()
    (define db (config-open-db config #:read-only? #t #:allow-none? #t))
    (unless db
      (eprintf "; database not initialized\n"))
    (when db
-     (case mode
-       [(full)
-        (define (adjust-dirs-row v)
-          (match v
-            [(vector label path entries)
-             (list label path (regexp-split #rx#"\0" entries))]))
-        (define (adjust-files-row v)
-          (match v
-            [(vector label path mtime b2bs)
-             (list label path mtime (bytes->b2 b2bs))]))
-        (printf "; directories:\n")
-        (pretty-write
-         (map adjust-dirs-row
-              (query-rows db
-                "SELECT * FROM dirs ORDER BY label, path")))
-        (printf "\n;files:\n")
-        (pretty-write
-         (map adjust-files-row
-              (query-rows db
-                "SELECT * FROM files ORDER BY label, path")))]
-       [(files)
-        (for-each show
-                  (query-rows db
-                    "SELECT label, path FROM files ORDER BY label, path"))]
-       [(dirs)
-        (for-each show
-                  (query-rows db
-                    "SELECT label, path FROM dirs ORDER BY label, path"))])
+     (when (eq? mode 'dirs)
+       (for-each show
+                 (query-rows db
+                   "SELECT label, path FROM dirs ORDER BY label, path")))
+     (when (eq? mode 'files)
+       (for-each show
+                 (query-rows db
+                   "SELECT label, path FROM files ORDER BY label, path")))
+     (when (eq? mode 'paths)
+       (for-each show
+                 (query-rows db
+                   (string-append
+                    "SELECT label, path FROM dirs"
+                    " UNION SELECT label, path FROM files "
+                    " ORDER BY label, path"))))
+     (when (eq? mode 'full)
+       (define (adjust-dirs-row v)
+         (match v
+           [(vector label path entries)
+            (list label path (regexp-split #rx#"\0" entries))]))
+       (define (adjust-files-row v)
+         (match v
+           [(vector label path mtime b2bs)
+            (list label path mtime (bytes->b2 b2bs))]))
+       (printf "; directories:\n")
+       (pretty-write
+        (map adjust-dirs-row
+             (query-rows db
+               "SELECT * FROM dirs ORDER BY label, path")))
+       (printf "\n;files:\n")
+       (pretty-write
+        (map adjust-files-row
+             (query-rows db
+               "SELECT * FROM files ORDER BY label, path"))))
      (disconnect db))))
 
 (define subcommands-table
@@ -433,9 +441,9 @@ EOF
     (cond [(<= (char->integer #\0) c (char->integer #\9))
            (- c (char->integer #\0))]
           [(<= (char->integer #\a) c (char->integer #\f))
-           (- (+ c 10) (char->integer #\a))]
+           (+ 10 (- c (char->integer #\a)))]
           [(<= (char->integer #\A) c (char->integer #\F))
-           (- (+ c 10) (char->integer #\A))]
+           (+ 10 (- c (char->integer #\A)))]
           [else (error 'hex->bytes "invalid: ~e in ~e" c hexbs)]))
   (define len (quotient (bytes-length hexbs) 2))
   (define bs (make-bytes len))
@@ -554,6 +562,7 @@ EOF
 
 
 ;; ============================================================
+;; Catalog, Scan, Record
 
 ;; ----------------------------------------
 ;; Catalog -- read filesystem, write to db
