@@ -266,8 +266,11 @@ EOF
     (set! dry-run? #t)]
    #:args file-or-directory
    (define paths (map string->path file-or-directory))
-   (when (and all? (pair? paths))
-     (uerror "b2cat uncatalog: no arguments allowed after `--all` option"))
+   (if all?
+       (when (pair? paths)
+         (uerror "b2cat uncatalog: no arguments allowed after `--all` option"))
+       (when (null? paths)
+         (eprintf "b2cat uncatalog: no paths given\n")))
    (define db (config-open-db config #:allow-none? #t))
    (define recorder (and db (make-db-recorder db the-label)))
    (cond [(not db)
@@ -291,32 +294,49 @@ EOF
    (when db (disconnect db))))
 
 (define (run-dump-catalog args config)
-  (define (adjust-dirs-row v)
-    (match v
-      [(vector label path entries)
-       (list label path (regexp-split #rx#"\0" entries))]))
-  (define (adjust-files-row v)
-    (match v
-      [(vector label path mtime b2bs)
-       (list label path mtime (bytes->b2 b2bs))]))
+  (define (show v)
+    (match-define (vector label path) v)
+    (printf "~a\n" (if (equal? label #"") path (bytes-append #"@" label #" " path))))
+  (define mode 'full)
   (command-line
    #:argv args
+   #:once-any
+   [("--dirs") "List directory names" (set! mode 'dirs)]
+   [("--files") "List file names" (set! mode 'files)]
    #:args ()
    (define db (config-open-db config #:read-only? #t #:allow-none? #t))
-   (cond [db
-          (printf "; Directories:\n")
-          (pretty-write
-           (map adjust-dirs-row
-                (query-rows db
-                  "SELECT * FROM dirs ORDER BY label, path")))
-          (printf "\n;Files:\n")
-          (pretty-write
-           (map adjust-files-row
-                (query-rows db
-                  "SELECT * FROM files ORDER BY label, path")))
-          (disconnect db)]
-         [else
-          (printf "; Database not initialized\n")])))
+   (unless db
+     (printf "; Database not initialized\n"))
+   (when db
+     (case mode
+       [(full)
+        (define (adjust-dirs-row v)
+          (match v
+            [(vector label path entries)
+             (list label path (regexp-split #rx#"\0" entries))]))
+        (define (adjust-files-row v)
+          (match v
+            [(vector label path mtime b2bs)
+             (list label path mtime (bytes->b2 b2bs))]))
+        (printf "; Directories:\n")
+        (pretty-write
+         (map adjust-dirs-row
+              (query-rows db
+                "SELECT * FROM dirs ORDER BY label, path")))
+        (printf "\n;Files:\n")
+        (pretty-write
+         (map adjust-files-row
+              (query-rows db
+                "SELECT * FROM files ORDER BY label, path")))]
+       [(files)
+        (for-each show
+                  (query-rows db
+                    "SELECT label, path FROM files ORDER BY label, path"))]
+       [(dirs)
+        (for-each show
+                  (query-rows db
+                    "SELECT label, path FROM dirs ORDER BY label, path"))])
+     (disconnect db))))
 
 (define subcommands-table
   (hash "catalog" run-catalog
