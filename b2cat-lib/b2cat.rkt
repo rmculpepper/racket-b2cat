@@ -91,6 +91,13 @@ EOF
    'record-report report:path
    'scan-report report:content
 
+   ;; Controls which differences between filesystem and catalog are counted and
+   ;; summarized.
+   'traverse-count report:detail   ;; currently always overwritten by subcommand
+   'catalog-count report:detail
+   'record-count report:path
+   'scan-count report:content
+
    ;; Follow soft links? If false, then soft links are excluded from traversal.
    ;; Note: no cycle detection or follow limit, so if true, may loop forever.
    'follow-links? #f
@@ -147,9 +154,20 @@ EOF
                         new/found new/not-found new/unknown
                         deleted))
 (define report:content '(found not-found))
+(define report:new-content '(not-found))
 (define report:path '(unmodified modified new deleted))
 
 (define dotfile-rx #rx#"^[.]")
+
+(define (config-add-exclude config exclude0 #:who [who 'b2cat])
+  (define exclude
+    (cond [(string? exclude0)
+           (define elem (string->path exclude0))
+           (cond [(path-element? elem) elem]
+                 [else (uerror "~a: invalid exclude: ~e" who exclude0)])]
+          [(byte-regexp? exclude0) exclude0]
+          [else (uerror "~a: invalid exclude: ~e" who exclude0)]))
+  (hash-update config 'excludes (lambda (xs) (cons exclude xs)) null))
 
 
 ;; ============================================================
@@ -180,6 +198,8 @@ EOF
   (define the-label #"")
   (set! config (hash-set config 'traverse-report
                          (hash-ref config 'catalog-report)))
+  (set! config (hash-set config 'traverse-count
+                         (hash-ref config 'catalog-count)))
   (command-line
    #:program (make-program-name "catalog")
    #:argv args
@@ -187,6 +207,10 @@ EOF
    [("-l" "--label")
     label "Set label for catalog entries"
     (set! the-label (string->bytes/utf-8 label))]
+   #:multi
+   [("-x" "--exclude")
+    name "Exclude files and directories with given name"
+    (set! config (config-add-exclude config name #:who "b2cat record"))]
    #:args file-or-directory
    (define paths (map string->path file-or-directory))
    (when (null? paths)
@@ -205,6 +229,8 @@ EOF
   (define out-file #f)
   (set! config (hash-set config 'traverse-report
                          (hash-ref config 'record-report)))
+  (set! config (hash-set config 'traverse-count
+                         (hash-ref config 'record-count)))
   (command-line
    #:argv args
    #:once-each
@@ -214,6 +240,10 @@ EOF
    [("-o" "--output")
     output-file "Write b2sum entries to given file"
     (set! out-file output-file)]
+   #:multi
+   [("-x" "--exclude")
+    name "Exclude files and directories with given name"
+    (set! config (config-add-exclude config name #:who "b2cat record"))]
    #:args (directory)
    (define dirp (simplify/complete-path directory))
    (unless (directory-exists? dirp)
@@ -238,9 +268,19 @@ EOF
 (define (run-scan args config)
   (set! config (hash-set config 'traverse-report
                          (hash-ref config 'scan-report)))
+  (set! config (hash-set config 'traverse-count
+                         (hash-ref config 'scan-count)))
   (command-line
    #:program (make-program-name "scan")
    #:argv args
+   #:once-each
+   [("-n" "--report-new")
+    "Report only new content"
+    (set! config (hash-set config 'traverse-report report:new-content))]
+   #:multi
+   [("-x" "--exclude")
+    name "Exclude files and directories with given name"
+    (set! config (config-add-exclude config name #:who "b2cat record"))]
    #:args file-or-directory
    (define paths (map string->path file-or-directory))
    (when (null? paths)
@@ -660,6 +700,8 @@ EOF
 
     (field [traverse-report ;; (Listof Symbol)
             (hash-ref config 'traverse-report)]
+           [traverse-count ;; (Listof Symbol)
+            (hash-ref config 'traverse-count)]
            [follow-links? ;; Boolean
             (hash-ref config 'follow-links?)]
            [ignore-unreadable? ;; Boolean
@@ -673,8 +715,10 @@ EOF
            [read-other-b2sum-files? ;; Boolean
             (hash-ref config 'read-other-b2sum-files?)]
            [excludes ;; (Listof (U PathElem Regexp))
-            (map (lambda (v) (if (string? v) (string->path v) v))
-                 (hash-ref config 'excludes))])
+            (hash-ref config 'excludes)])
+
+    (field [counter:soft-links 0]
+           [status-counters (make-hash)])
 
     ;; current-cache : Parameter of B2Hash
     ;; Populated from "dir.b2sum" files.
@@ -688,14 +732,14 @@ EOF
         (send recorder initialize))
       (traverse-path path)
       (for ([recorder (in-list recorders)])
-        (send recorder commit)))
+        (send recorder commit))
+      (report-counters))
 
     ;; traverse-path : SPath -> Void
     (define/public (traverse-path path)
       (log-b2cat-debug "traverse: ~e" path)
       (cond [(and (not follow-links?) (link-exists? path))
-             (log-b2cat-error "ignoring soft link: ~a" path)
-             (void)]
+             (handle-soft-link path)]
             [(directory-exists? path)
              (cond [(path-permits? path '(read execute))
                     (traverse-directory path)]
@@ -787,14 +831,16 @@ EOF
 
     ;; report-status : Path Symbol -> Void
     (define/public (report-status path mode)
-      (match (assoc mode report-mode-table)
-        [(list _ indicator submodes)
-         (cond [(memq mode traverse-report)
-                (printf "~a ~a\n" indicator path)]
-               [else
-                (for ([submode (in-list submodes)])
-                  (report-status path submode))])]
-        [#f (error 'b2cat "internal error: invalid report mode: ~e" mode)]))
+      (let loop ([mode mode])
+        (match (assoc mode report-mode-table)
+          [(list _ indicator submodes)
+           (when (memq mode traverse-count)
+             (hash-update! status-counters indicator add1 0))
+           (when (memq mode traverse-report)
+             (printf "~a ~a\n" indicator path))
+           (for ([submode (in-list submodes)])
+             (loop submode))]
+          [#f (error 'b2cat "internal error: invalid report mode: ~e" mode)])))
 
     ;; ----------------------------------------
 
@@ -825,6 +871,19 @@ EOF
       (if ignore-unreadable?
           (log-b2cat-error "unreadable ~a: ~e" what path)
           (error 'b2cat "unreadable ~a: ~e" what path)))
+
+    ;; handle-soft-link : Path -> Void
+    (define/public (handle-soft-link path)
+      (set! counter:soft-links (add1 counter:soft-links)))
+
+    ;; ----------------------------------------
+
+    ;; report-counter: -> Void
+    (define/public (report-counters)
+      (unless (zero? counter:soft-links)
+        (eprintf "Ignored soft links: ~s\n" counter:soft-links))
+      (for ([(indicator n) (in-hash status-counters)])
+        (eprintf "Total [~a]: ~s\n" indicator n)))
 
     ;; ----------------------------------------
 
@@ -903,8 +962,8 @@ EOF
       (match (query-maybe-row db
                "SELECT entries FROM dirs WHERE label = ? AND path = ?"
                label (bytes-ensure/ (path->bytes dpath)))
-        [(vector entries)
-         (map bytes->path (regexp-split #rx#"\0" entries))]
+        [(vector #"") null]
+        [(vector entries) (map bytes->path (regexp-split #rx#"\0" entries))]
         [#f #f]))
 
     ;; get-b2-count : B2 -> Nat
