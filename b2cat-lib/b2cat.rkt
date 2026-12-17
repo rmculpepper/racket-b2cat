@@ -103,7 +103,7 @@ EOF
    'follow-links? #f
 
    ;; Ignore unreadable files/directories? If false, raises error instead.
-   'ignore-unreadable? #f
+   'ignore-unreadable? #t
 
    ;; Trust recorded (in DB or "dir.b2sum") b2sum if recorded mtime is not
    ;; earlier than mtime of file.
@@ -718,6 +718,7 @@ EOF
             (hash-ref config 'excludes)])
 
     (field [counter:soft-links 0]
+           [counter:unreadable 0]
            [status-counters (make-hash)])
 
     ;; current-cache : Parameter of B2Hash
@@ -868,6 +869,7 @@ EOF
 
     ;; unreadable : Symbol Path -> Void
     (define/public (unreadable what path)
+      (set! counter:unreadable (add1 counter:unreadable))
       (if ignore-unreadable?
           (log-b2cat-error "unreadable ~a: ~e" what path)
           (error 'b2cat "unreadable ~a: ~e" what path)))
@@ -882,6 +884,8 @@ EOF
     (define/public (report-counters)
       (unless (zero? counter:soft-links)
         (eprintf "Ignored soft links: ~s\n" counter:soft-links))
+      (unless (zero? counter:unreadable)
+        (eprintf "Unreadable paths: ~s\n" counter:unreadable))
       (for ([(indicator n) (in-hash status-counters)])
         (eprintf "Total [~a]: ~s\n" indicator n)))
 
@@ -1181,7 +1185,7 @@ EOF
 (define (file-b2sum path)
   (define out (open-output-bytes))
   (unless (parameterize ((current-output-port out))
-            (system* "/usr/bin/b2sum" path))
+            (system* "/usr/bin/b2sum" "-z" path))
     (error 'file-b2sum "failed: ~e" path))
   (define b2 (get-output-bytes out #f 0 B2HEXLEN))
   (unless (b2? b2) (error 'b2cat "invalid output from b2sum command"))
